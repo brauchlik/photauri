@@ -28,10 +28,13 @@
     photos: [],
     allTags: [],
     albums: [],
+    roots: [],
     selectedIds: new Set(),
     lastSelectedIdx: -1,
     pendingAlbumPhotoIds: null,
     expandedYears: new Set(),
+    didAutoExpandYear: false,
+    stickyFav: false,
     lightboxIndex: -1,
     slideshowTimer: null,
     pipetteMode: false,
@@ -176,7 +179,11 @@
     el("count-favs").textContent = tree.favorites ?? 0;
     state.allTags = tree.tags || [];
     state.albums = tree.albums || [];
+    state.roots = tree.roots || [];
     updateTagDatalist();
+    if (!el("folder-modal").classList.contains("hidden")) {
+      renderFolderManager();
+    }
 
     el("nav-all").classList.toggle("active", state.activeKey === "all");
     el("nav-favs").classList.toggle("active", state.activeKey === "favs");
@@ -184,11 +191,11 @@
     // Years & Months
     const yearsTree = el("years-tree");
     yearsTree.innerHTML = "";
+    if (!state.didAutoExpandYear && tree.years.length > 0) {
+      state.expandedYears.add(tree.years[0].year);
+      state.didAutoExpandYear = true;
+    }
     for (const y of tree.years) {
-      if (state.expandedYears.size === 0 && tree.years.length > 0) {
-        state.expandedYears.add(tree.years[0].year);
-      }
-
       const isExpanded = state.expandedYears.has(y.year);
       const yBtn = document.createElement("button");
       yBtn.className = `nav-item ${state.activeKey === `y:${y.year}` ? "active" : ""}`;
@@ -410,8 +417,10 @@
       renderLightboxFav(photo);
     }
     await refreshSidebar();
-    if (state.filter.favorites_only && !photo.is_favorite) {
-      await loadPhotos();
+    if (state.activeKey === "favs" || state.stickyFav) {
+      if (!photo.is_favorite) {
+        await loadPhotos();
+      }
     }
   }
 
@@ -502,7 +511,11 @@
   });
 
   async function loadPhotos() {
-    const photos = await invoke("get_photos", { filter: state.filter });
+    const queryFilter = {
+      ...state.filter,
+      favorites_only: Boolean(state.filter.favorites_only || state.stickyFav),
+    };
+    const photos = await invoke("get_photos", { filter: queryFilter });
     state.photos = photos;
     const validIds = new Set(photos.map((p) => p.id));
     for (const id of Array.from(state.selectedIds)) {
@@ -865,7 +878,15 @@
   };
 
   // Navigation & Actions
+  el("btn-fav-filter").onclick = () => {
+    state.stickyFav = !state.stickyFav;
+    el("btn-fav-filter").classList.toggle("btn-fav-active", state.stickyFav);
+    loadPhotos();
+  };
+
   el("nav-all").onclick = () => {
+    state.stickyFav = false;
+    el("btn-fav-filter").classList.remove("btn-fav-active");
     selectFilter("all", { year: null, month: null, folder_rel: null, favorites_only: false, tag: null, album_id: null }, "Alle Fotos");
   };
   el("nav-favs").onclick = () => {
@@ -884,6 +905,110 @@
   el("btn-add-folder").onclick = triggerPick;
   el("btn-empty-pick").onclick = triggerPick;
   el("btn-rescan").onclick = () => invoke("rescan_all");
+
+  // Picasa-style Folder Manager
+  function renderFolderManager() {
+    const list = el("fm-list");
+    list.innerHTML = "";
+    if (!state.roots.length) {
+      const empty = document.createElement("div");
+      empty.className = "fm-empty";
+      empty.textContent = "Noch keine Foto-Ordner hinzugefügt.";
+      list.appendChild(empty);
+      return;
+    }
+
+    const modes = [
+      { key: "always", label: "Immer" },
+      { key: "once", label: "Einmal" },
+      { key: "never", label: "Aus" },
+    ];
+
+    for (const r of state.roots) {
+      const row = document.createElement("div");
+      row.className = "fm-row";
+
+      const info = document.createElement("div");
+      info.className = "fm-info";
+
+      const pathEl = document.createElement("div");
+      pathEl.className = "fm-path";
+      pathEl.title = r.path;
+      pathEl.textContent = r.path;
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "fm-meta";
+      const countText = `${r.photo_count ?? 0} ${(r.photo_count ?? 0) === 1 ? "Foto" : "Fotos"}`;
+      metaEl.textContent = r.scan_incomplete ? `${countText} · Scan unvollständig` : countText;
+
+      info.appendChild(pathEl);
+      info.appendChild(metaEl);
+
+      const actions = document.createElement("div");
+      actions.className = "fm-actions";
+
+      const seg = document.createElement("div");
+      seg.className = "seg-group";
+      for (const m of modes) {
+        const b = document.createElement("button");
+        b.className = `seg-btn ${r.scan_mode === m.key ? "active" : ""}`;
+        b.textContent = m.label;
+        b.onclick = async () => {
+          await invoke("set_root_scan_mode", { rootId: r.id, scanMode: m.key });
+          r.scan_mode = m.key;
+          renderFolderManager();
+        };
+        seg.appendChild(b);
+      }
+
+      const scanBtn = document.createElement("button");
+      scanBtn.className = "btn btn-sm";
+      scanBtn.title = "Diesen Ordner jetzt scannen";
+      scanBtn.textContent = "↻";
+      scanBtn.onclick = async () => {
+        closeFolderManager();
+        await invoke("scan_single_root", { rootId: r.id });
+      };
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-sm";
+      delBtn.title = "Ordner aus FotoKiste entfernen (Originale bleiben erhalten)";
+      delBtn.textContent = "×";
+      delBtn.onclick = async () => {
+        await invoke("remove_root", { rootId: r.id });
+        await refreshSidebar();
+        await loadPhotos();
+      };
+
+      actions.appendChild(seg);
+      actions.appendChild(scanBtn);
+      actions.appendChild(delBtn);
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      list.appendChild(row);
+    }
+  }
+
+  function openFolderManager() {
+    renderFolderManager();
+    el("folder-modal").classList.remove("hidden");
+  }
+
+  function closeFolderManager() {
+    el("folder-modal").classList.add("hidden");
+  }
+
+  el("btn-folders").onclick = openFolderManager;
+  el("fm-close").onclick = closeFolderManager;
+  el("fm-close-x").onclick = closeFolderManager;
+  el("fm-add").onclick = async () => {
+    closeFolderManager();
+    await triggerPick();
+  };
+  el("folder-modal").addEventListener("click", (e) => {
+    if (e.target === el("folder-modal")) closeFolderManager();
+  });
 
   let searchDebounce = null;
   el("search-input").addEventListener("input", (e) => {
@@ -960,6 +1085,10 @@
 
     if (lbHidden) {
       if (!inInput && e.key === "Escape") {
+        if (!el("folder-modal").classList.contains("hidden")) {
+          closeFolderManager();
+          return;
+        }
         closeCtxMenu();
         clearSelection();
       } else if (!inInput && (e.ctrlKey || e.metaKey) && (e.key === "a" || e.key === "A")) {
@@ -991,7 +1120,9 @@
     }
   });
 
-  // Listen for indexer progress
+  // Listen for indexer progress (with live batch UI refresh throttled)
+  let lastBatchRefresh = 0;
+  let batchRefreshInFlight = false;
   listen("scan-progress", async (event) => {
     const { phase, current, total, message } = event.payload;
     const wrap = el("progress-wrap");
@@ -1009,16 +1140,31 @@
       fill.style.width = phase === "done" ? "100%" : "25%";
     }
 
-    if (phase === "done") {
+    if (phase === "batch") {
+      const now = Date.now();
+      if (!batchRefreshInFlight && now - lastBatchRefresh >= 1500) {
+        batchRefreshInFlight = true;
+        lastBatchRefresh = now;
+        try {
+          await refreshSidebar();
+          if (state.lightboxIndex < 0) {
+            await loadPhotos();
+          }
+        } finally {
+          batchRefreshInFlight = false;
+        }
+      }
+    } else if (phase === "done") {
       await refreshSidebar();
       await loadPhotos();
       setTimeout(() => wrap.classList.add("hidden"), 2500);
     }
   });
 
-  // Initial load
+  // Initial load + automatic background scan for "always" / interrupted "once" roots
   (async () => {
     await refreshSidebar();
     await loadPhotos();
+    invoke("auto_scan_on_start").catch(() => {});
   })();
 })();

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::http::{header, Response, StatusCode};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 struct AppState {
@@ -53,26 +53,90 @@ fn pick_and_scan_folder(app: AppHandle, state: State<AppState>) -> Result<Option
     Ok(None)
 }
 
-#[tauri::command]
-fn rescan_all(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    if state.scanning.swap(true, Ordering::SeqCst) {
-        return Ok(());
+fn spawn_auto_roots_scan(
+    app: AppHandle,
+    db_path: PathBuf,
+    thumbs_dir: PathBuf,
+    scanning: Arc<AtomicBool>,
+    emit_when_empty: bool,
+) {
+    if scanning.swap(true, Ordering::SeqCst) {
+        return;
     }
-    let db_path = state.db_path.clone();
-    let thumbs_dir = state.thumbs_dir.clone();
-    let scanning = state.scanning.clone();
-
     std::thread::spawn(move || {
         if let Ok(conn) = db::init_db(&db_path) {
-            if let Ok(roots) = db::get_roots(&conn) {
-                for r in roots {
-                    let _ = indexer::scan_root(&app, &db_path, &thumbs_dir, r.id, &r.path);
+            if let Ok(roots) = db::get_roots_for_auto_scan(&conn) {
+                if roots.is_empty() && emit_when_empty {
+                    let _ = app.emit(
+                        "scan-progress",
+                        indexer::ScanProgress {
+                            phase: "done".into(),
+                            current: 0,
+                            total: 0,
+                            message: "Keine Ordner auf „Immer scannen“".into(),
+                        },
+                    );
+                } else {
+                    for r in roots {
+                        let _ = indexer::scan_root(&app, &db_path, &thumbs_dir, r.id, &r.path);
+                    }
                 }
             }
         }
         scanning.store(false, Ordering::SeqCst);
     });
+}
 
+#[tauri::command]
+fn rescan_all(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    spawn_auto_roots_scan(
+        app,
+        state.db_path.clone(),
+        state.thumbs_dir.clone(),
+        state.scanning.clone(),
+        true,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn auto_scan_on_start(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    spawn_auto_roots_scan(
+        app,
+        state.db_path.clone(),
+        state.thumbs_dir.clone(),
+        state.scanning.clone(),
+        false,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn set_root_scan_mode(state: State<AppState>, root_id: i64, scan_mode: String) -> Result<(), String> {
+    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    db::set_root_scan_mode(&conn, root_id, &scan_mode).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_root(state: State<AppState>, root_id: i64) -> Result<(), String> {
+    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    db::remove_root(&conn, root_id, &state.thumbs_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn scan_single_root(app: AppHandle, state: State<AppState>, root_id: i64) -> Result<(), String> {
+    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    let roots = db::get_roots(&conn).map_err(|e| e.to_string())?;
+    if let Some(r) = roots.into_iter().find(|r| r.id == root_id) {
+        spawn_scan(
+            app,
+            state.db_path.clone(),
+            state.thumbs_dir.clone(),
+            state.scanning.clone(),
+            r.id,
+            r.path,
+        );
+    }
     Ok(())
 }
 
@@ -233,6 +297,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             pick_and_scan_folder,
             rescan_all,
+            auto_scan_on_start,
+            set_root_scan_mode,
+            remove_root,
+            scan_single_root,
             get_sidebar_tree,
             get_photos,
             toggle_favorite,

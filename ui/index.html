@@ -18,9 +18,11 @@
         <span class="brand" data-tauri-drag-region>FotoKiste</span>
         <button id="btn-add-folder" class="btn btn-primary">+ Ordner wählen</button>
         <button id="btn-rescan" class="btn">Neu scannen</button>
+        <button id="btn-folders" class="btn" title="Ordner-Manager (Immer / Einmal / Aus)">Ordner…</button>
       </div>
       <div class="topbar-right" data-tauri-drag-region>
         <input id="search-input" type="search" class="search" placeholder="Suchen (Name, Ordner, Tag, Datum)…" />
+        <button id="btn-fav-filter" class="btn btn-icon" title="Nur Favoriten in aktueller Auswahl zeigen" aria-label="Nur Favoriten">★</button>
         <button id="btn-slideshow" class="btn" disabled>▶ Dia-Show</button>
         <div id="win-controls" class="win-controls">
           <button id="win-min" class="win-btn" title="Minimieren" aria-label="Minimieren">─</button>
@@ -111,6 +113,24 @@
 
   <!-- Grid Context Menu -->
   <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
+
+  <!-- Picasa-style Folder Manager Modal -->
+  <div id="folder-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>Ordner-Manager</span>
+        <button id="fm-close-x" class="lb-editor-close" title="Schließen">✕</button>
+      </div>
+      <div class="modal-sub">
+        <strong>Immer</strong> scannt beim Start &amp; „Neu scannen“ · <strong>Einmal</strong> holt nur abgebrochene Scans nach · <strong>Aus</strong> pausiert den Ordner.
+      </div>
+      <div id="fm-list" class="fm-list"></div>
+      <div class="modal-foot">
+        <button id="fm-add" class="btn btn-primary">+ Ordner hinzufügen</button>
+        <button id="fm-close" class="btn">Schließen</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Lightbox / Slideshow -->
   <div id="lightbox" class="lightbox hidden" tabindex="-1">

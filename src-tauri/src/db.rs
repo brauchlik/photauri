@@ -7,6 +7,9 @@ use std::path::Path;
 pub struct RootFolder {
     pub id: i64,
     pub path: String,
+    pub scan_mode: String,
+    pub scan_incomplete: bool,
+    pub photo_count: i64,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -79,20 +82,13 @@ pub struct PhotoFilter {
     pub sort_asc: Option<bool>,
 }
 
-fn ensure_photo_columns(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(photos)")?;
+fn ensure_table_columns(conn: &Connection, table: &str, migrations: &[(&str, &str)]) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let cols: HashSet<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<Result<HashSet<_>>>()?;
 
-    let migrations = [
-        ("is_favorite", "ALTER TABLE photos ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0"),
-        ("wb_r", "ALTER TABLE photos ADD COLUMN wb_r REAL NOT NULL DEFAULT 1.0"),
-        ("wb_g", "ALTER TABLE photos ADD COLUMN wb_g REAL NOT NULL DEFAULT 1.0"),
-        ("wb_b", "ALTER TABLE photos ADD COLUMN wb_b REAL NOT NULL DEFAULT 1.0"),
-    ];
-
-    for (col, ddl) in migrations {
+    for &(col, ddl) in migrations {
         if !cols.contains(col) {
             conn.execute(ddl, [])?;
         }
@@ -109,7 +105,9 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS roots (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              path TEXT NOT NULL UNIQUE,
-             added_at INTEGER NOT NULL
+             added_at INTEGER NOT NULL,
+             scan_mode TEXT NOT NULL DEFAULT 'always',
+             scan_incomplete INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS photos (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,7 +156,24 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
          CREATE INDEX IF NOT EXISTS idx_photo_tags_tag ON photo_tags(tag_id);
          CREATE INDEX IF NOT EXISTS idx_album_photos_album ON album_photos(album_id);",
     )?;
-    ensure_photo_columns(&conn)?;
+    ensure_table_columns(
+        &conn,
+        "roots",
+        &[
+            ("scan_mode", "ALTER TABLE roots ADD COLUMN scan_mode TEXT NOT NULL DEFAULT 'always'"),
+            ("scan_incomplete", "ALTER TABLE roots ADD COLUMN scan_incomplete INTEGER NOT NULL DEFAULT 0"),
+        ],
+    )?;
+    ensure_table_columns(
+        &conn,
+        "photos",
+        &[
+            ("is_favorite", "ALTER TABLE photos ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0"),
+            ("wb_r", "ALTER TABLE photos ADD COLUMN wb_r REAL NOT NULL DEFAULT 1.0"),
+            ("wb_g", "ALTER TABLE photos ADD COLUMN wb_g REAL NOT NULL DEFAULT 1.0"),
+            ("wb_b", "ALTER TABLE photos ADD COLUMN wb_b REAL NOT NULL DEFAULT 1.0"),
+        ],
+    )?;
     Ok(conn)
 }
 
@@ -176,14 +191,62 @@ pub fn add_or_get_root(conn: &Connection, path: &str) -> Result<i64> {
 }
 
 pub fn get_roots(conn: &Connection) -> Result<Vec<RootFolder>> {
-    let mut stmt = conn.prepare("SELECT id, path FROM roots ORDER BY id ASC")?;
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.path, r.scan_mode, r.scan_incomplete, COUNT(p.id)
+         FROM roots r
+         LEFT JOIN photos p ON p.root_id = r.id
+         GROUP BY r.id
+         ORDER BY r.id ASC",
+    )?;
     let rows = stmt.query_map([], |row| {
         Ok(RootFolder {
             id: row.get(0)?,
             path: row.get(1)?,
+            scan_mode: row.get(2)?,
+            scan_incomplete: row.get::<_, i64>(3)? != 0,
+            photo_count: row.get(4)?,
         })
     })?;
     rows.collect()
+}
+
+pub fn get_roots_for_auto_scan(conn: &Connection) -> Result<Vec<RootFolder>> {
+    Ok(get_roots(conn)?
+        .into_iter()
+        .filter(|r| r.scan_mode == "always" || (r.scan_mode == "once" && r.scan_incomplete))
+        .collect())
+}
+
+pub fn set_root_scan_mode(conn: &Connection, root_id: i64, scan_mode: &str) -> Result<()> {
+    let mode = match scan_mode {
+        "always" | "once" | "never" => scan_mode,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    conn.execute(
+        "UPDATE roots SET scan_mode = ?1 WHERE id = ?2",
+        params![mode, root_id],
+    )?;
+    Ok(())
+}
+
+pub fn set_root_incomplete(conn: &Connection, root_id: i64, incomplete: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE roots SET scan_incomplete = ?1 WHERE id = ?2",
+        params![if incomplete { 1 } else { 0 }, root_id],
+    )?;
+    Ok(())
+}
+
+pub fn remove_root(conn: &Connection, root_id: i64, thumbs_dir: &Path) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT id FROM photos WHERE root_id = ?1")?;
+    let ids: Vec<i64> = stmt
+        .query_map(params![root_id], |r| r.get(0))?
+        .collect::<Result<Vec<_>>>()?;
+    for id in ids {
+        let _ = std::fs::remove_file(thumbs_dir.join(format!("{id}.jpg")));
+    }
+    conn.execute("DELETE FROM roots WHERE id = ?1", params![root_id])?;
+    Ok(())
 }
 
 pub fn get_existing_for_root(
@@ -663,6 +726,17 @@ mod tests {
         assert_eq!(get_sidebar_tree(&conn).unwrap().albums[0].count, 1);
         delete_album(&conn, alb.id).unwrap();
         assert!(get_sidebar_tree(&conn).unwrap().albums.is_empty());
+
+        // Root scan modes (always / once / never) & incomplete resume
+        assert_eq!(get_roots_for_auto_scan(&conn).unwrap().len(), 1);
+        set_root_scan_mode(&conn, root_id, "once").unwrap();
+        assert!(get_roots_for_auto_scan(&conn).unwrap().is_empty());
+        set_root_incomplete(&conn, root_id, true).unwrap();
+        assert_eq!(get_roots_for_auto_scan(&conn).unwrap().len(), 1);
+        set_root_scan_mode(&conn, root_id, "never").unwrap();
+        assert!(get_roots_for_auto_scan(&conn).unwrap().is_empty());
+        remove_root(&conn, root_id, &dir).unwrap();
+        assert_eq!(get_sidebar_tree(&conn).unwrap().total, 0);
 
         let after_rm = remove_photo_tag(&conn, 1, "Safari").unwrap();
         assert!(after_rm.is_empty());
