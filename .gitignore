@@ -1,0 +1,5 @@
+# Ignore Rust build artifacts and local SQLite/cache files
+src-tauri/target/
+**/*.db
+**/*.db-wal
+**/*.db-shm

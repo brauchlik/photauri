@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FotoKiste</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Offscreen SVG filter definitions for non-destructive white balance -->
+  <svg id="wb-svg-defs" width="0" height="0" style="position:absolute;pointer-events:none;" aria-hidden="true">
+    <defs id="wb-defs"></defs>
+  </svg>
+
+  <div class="app-shell">
+    <header class="topbar" data-tauri-drag-region>
+      <div class="topbar-left" data-tauri-drag-region>
+        <span class="brand" data-tauri-drag-region>FotoKiste</span>
+        <button id="btn-add-folder" class="btn btn-primary">+ Ordner wählen</button>
+        <button id="btn-rescan" class="btn">Neu scannen</button>
+      </div>
+      <div class="topbar-right" data-tauri-drag-region>
+        <input id="search-input" type="search" class="search" placeholder="Suchen (Name, Ordner, Tag, Datum)…" />
+        <button id="btn-slideshow" class="btn" disabled>▶ Dia-Show</button>
+        <div id="win-controls" class="win-controls">
+          <button id="win-min" class="win-btn" title="Minimieren" aria-label="Minimieren">─</button>
+          <button id="win-max" class="win-btn" title="Maximieren" aria-label="Maximieren">□</button>
+          <button id="win-close" class="win-btn win-close" title="Schließen" aria-label="Schließen">✕</button>
+        </div>
+      </div>
+    </header>
+
+    <div id="progress-wrap" class="progress-wrap hidden">
+      <div class="progress-track">
+        <div id="progress-fill" class="progress-fill"></div>
+      </div>
+      <span id="progress-text" class="progress-text">Bereite vor…</span>
+    </div>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="nav-section">
+          <button id="nav-all" class="nav-item active">
+            <span>Alle Fotos</span>
+            <span id="count-all" class="count">0</span>
+          </button>
+          <button id="nav-favs" class="nav-item">
+            <span>★ Favoriten</span>
+            <span id="count-favs" class="count">0</span>
+          </button>
+        </div>
+
+        <div class="nav-section">
+          <div class="nav-heading">Zeit</div>
+          <div id="years-tree" class="nav-list"></div>
+        </div>
+
+        <div id="tags-section" class="nav-section hidden">
+          <div class="nav-heading">Tags</div>
+          <div id="tags-tree" class="nav-list"></div>
+        </div>
+
+        <div class="nav-section">
+          <div class="nav-heading nav-heading-row">
+            <span>Alben</span>
+            <button id="btn-new-album" class="nav-add-btn" title="Neues Album erstellen">+</button>
+          </div>
+          <div id="album-new-row" class="album-new-row hidden">
+            <input id="album-new-input" class="album-new-input" type="text" placeholder="Albumname…" />
+          </div>
+          <div id="albums-tree" class="nav-list"></div>
+        </div>
+
+        <div class="nav-section">
+          <div class="nav-heading">Ordner</div>
+          <div id="folders-tree" class="nav-list"></div>
+        </div>
+      </aside>
+
+      <main class="main-area">
+        <div class="view-header">
+          <h1 id="view-title" class="view-title">Alle Fotos</h1>
+          <span id="view-count" class="view-count">0 Fotos</span>
+        </div>
+
+        <div id="empty-state" class="empty-state hidden">
+          <p class="empty-title">Noch keine Fotos indiziert</p>
+          <p class="empty-sub">Wähle einen Foto-Ordner (z.B. mit Jahr/Monat-Unterordnern) zum Einlesen.</p>
+          <button id="btn-empty-pick" class="btn btn-primary">Foto-Ordner auswählen</button>
+        </div>
+
+        <div id="photo-grid" class="photo-grid"></div>
+      </main>
+    </div>
+
+    <footer class="statusbar">
+      <div class="status-left">
+        <span id="status-text" class="status-text">Bereit</span>
+        <button id="btn-clear-sel" class="status-btn hidden" title="Auswahl aufheben (Esc)">Auswahl aufheben</button>
+      </div>
+      <div class="status-controls">
+        <button id="btn-sort" class="status-btn" title="Sortierung umschalten">↓ Neueste</button>
+        <label class="thumb-slider-wrap" for="thumb-size">
+          <span>Kacheln</span>
+          <input id="thumb-size" class="thumb-slider" type="range" min="100" max="260" step="5" value="175" />
+          <span id="thumb-size-val" class="thumb-size-val">175 px</span>
+        </label>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Grid Context Menu -->
+  <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
+
+  <!-- Lightbox / Slideshow -->
+  <div id="lightbox" class="lightbox hidden" tabindex="-1">
+    <div class="lb-body">
+      <div class="lb-stage-wrap">
+        <button id="lb-close" class="lb-icon lb-close" title="Schließen (Esc)">✕</button>
+        <button id="lb-prev" class="lb-icon lb-nav lb-prev" title="Zurück (←)">‹</button>
+        <div class="lb-stage">
+          <img id="lb-img" alt="" crossorigin="anonymous" />
+        </div>
+        <button id="lb-next" class="lb-icon lb-nav lb-next" title="Weiter (→)">›</button>
+      </div>
+
+      <!-- Docked Side Editor Panel -->
+      <aside id="wb-panel" class="lb-editor hidden">
+        <div class="lb-editor-head">
+          <span>Bearbeiten</span>
+          <button id="lb-editor-close" class="lb-editor-close" title="Schließen">✕</button>
+        </div>
+        <div class="wb-section">
+          <div class="wb-section-title">Weißabgleich</div>
+          <div class="wb-actions">
+            <button id="wb-auto" class="btn btn-sm" title="Automatischer Weißabgleich">Auto</button>
+            <button id="wb-pipette" class="btn btn-sm" title="Neutralen Grau-/Weißpunkt im Bild anklicken">Pipette</button>
+            <button id="wb-reset" class="btn btn-sm" title="Auf Original zurücksetzen">Reset</button>
+          </div>
+          <div class="wb-row">
+            <span class="wb-label">Wärme</span>
+            <input id="wb-warmth" class="wb-slider" type="range" min="-40" max="40" step="1" value="0" />
+            <span id="wb-warmth-val" class="wb-val">0</span>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <div class="lb-bar">
+      <div class="lb-meta">
+        <span id="lb-filename" class="lb-filename"></span>
+        <span id="lb-details" class="lb-details"></span>
+      </div>
+
+      <div class="lb-tags">
+        <div id="lb-tag-chips" class="lb-tag-chips"></div>
+        <input id="lb-tag-input" class="lb-tag-input" type="text" list="tag-suggestions" placeholder="+ Tag" />
+        <datalist id="tag-suggestions"></datalist>
+      </div>
+
+      <div class="lb-controls">
+        <button id="lb-fav" class="btn btn-sm" title="Favorit umschalten (F)">☆</button>
+        <button id="lb-wb-toggle" class="btn btn-sm btn-icon" title="Bearbeiten / Weißabgleich (E / W)" aria-label="Bearbeiten">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 20h9"/>
+            <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+          </svg>
+        </button>
+        <button id="lb-reveal" class="btn btn-sm" title="Im Explorer zeigen">Ordner</button>
+        <span id="lb-index" class="lb-index"></span>
+        <button id="lb-play" class="btn btn-sm">▶ Dia-Show</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
