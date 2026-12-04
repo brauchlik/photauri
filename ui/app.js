@@ -41,6 +41,7 @@
     didAutoExpandFolders: false,
     collapsedSections: new Set(JSON.parse(localStorage.getItem("fotokiste.collapsedSections") || "[]")),
     stickyFav: false,
+    groupByDay: localStorage.getItem("fotokiste.groupByDay") === "1",
     lightboxIndex: -1,
     slideshowTimer: null,
     pipetteMode: false,
@@ -83,9 +84,31 @@
   el("btn-sort").onclick = () => {
     state.filter.sort_asc = !state.filter.sort_asc;
     updateSortButton();
+
+  function updateGroupDayButton() {
+    el("btn-group-day").classList.toggle("active", state.groupByDay);
+  }
+  el("btn-group-day").onclick = () => {
+    state.groupByDay = !state.groupByDay;
+    localStorage.setItem("fotokiste.groupByDay", state.groupByDay ? "1" : "0");
+    updateGroupDayButton();
+    renderGrid();
+  };
+  updateGroupDayButton();
     loadPhotos();
   };
   updateSortButton();
+
+  function updateGroupDayButton() {
+    el("btn-group-day").classList.toggle("active", state.groupByDay);
+  }
+  el("btn-group-day").onclick = () => {
+    state.groupByDay = !state.groupByDay;
+    localStorage.setItem("fotokiste.groupByDay", state.groupByDay ? "1" : "0");
+    updateGroupDayButton();
+    renderGrid();
+  };
+  updateGroupDayButton();
 
   // SVG White-Balance Filter Helpers
   function hasWbOffset(r, g, b) {
@@ -286,7 +309,22 @@
 
       const label = document.createElement("span");
       label.className = "nav-label";
-      label.textContent = a.name;
+      label.style.display = "inline-flex";
+      label.style.alignItems = "center";
+      label.style.gap = "7px";
+      if (a.cover_photo_id != null) {
+        const cov = document.createElement("img");
+        cov.className = "album-cover-mini";
+        cov.src = photoUrl("thumb", a.cover_photo_id);
+        cov.alt = "";
+        cov.loading = "lazy";
+        label.appendChild(cov);
+      }
+      const nameSpan = document.createElement("span");
+      nameSpan.style.overflow = "hidden";
+      nameSpan.style.textOverflow = "ellipsis";
+      nameSpan.textContent = a.name;
+      label.appendChild(nameSpan);
 
       const right = document.createElement("span");
       right.style.display = "inline-flex";
@@ -296,6 +334,15 @@
       const cnt = document.createElement("span");
       cnt.className = "count";
       cnt.textContent = String(a.count);
+
+      const editBtn = document.createElement("span");
+      editBtn.className = "album-edit";
+      editBtn.title = "Edit album info & cover";
+      editBtn.textContent = "✎";
+      editBtn.onclick = (e) => {
+        e.stopPropagation();
+        openAlbumModal(a);
+      };
 
       const del = document.createElement("span");
       del.className = "album-del";
@@ -312,6 +359,7 @@
       };
 
       right.appendChild(cnt);
+      right.appendChild(editBtn);
       right.appendChild(del);
       row.appendChild(label);
       row.appendChild(right);
@@ -518,12 +566,21 @@
 
   function syncAlbumMetaBar() {
     const bar = el("album-meta-bar");
+    const covImg = el("alb-cover-img");
     const alb = state.filter.album_id != null
       ? state.albums.find((a) => a.id === state.filter.album_id)
       : null;
     if (!alb) {
       bar.classList.add("hidden");
+      covImg.classList.add("hidden");
       return;
+    }
+    if (alb.cover_photo_id != null) {
+      covImg.src = photoUrl("thumb", alb.cover_photo_id);
+      covImg.classList.remove("hidden");
+      covImg.onclick = () => openAlbumModal(alb);
+    } else {
+      covImg.classList.add("hidden");
     }
     el("alb-date").value = alb.album_date || "";
     el("alb-loc").value = alb.location || "";
@@ -646,11 +703,24 @@
 
     if (state.filter.album_id != null) {
       const curAlbId = state.filter.album_id;
+      const curAlb = state.albums.find((a) => a.id === curAlbId);
+      const isCover = curAlb?.cover_photo_id === clickedPhoto.id;
       addSep();
+      addItem(isCover ? "✓ Album cover" : "★ Set as album cover", async () => {
+        const updated = await invoke("set_album_cover", {
+          albumId: curAlbId,
+          photoId: clickedPhoto.id,
+        });
+        if (curAlb) Object.assign(curAlb, updated);
+        await refreshSidebar();
+        syncAlbumMetaBar();
+        el("status-text").textContent = `Album cover set to ${clickedPhoto.filename}`;
+      });
       addItem("Remove from this album", async () => {
         await invoke("remove_photos_from_album", { albumId: curAlbId, photoIds: targetIds });
         state.selectedIds.clear();
         await refreshSidebar();
+        syncAlbumMetaBar();
         await loadPhotos();
       });
     }
@@ -680,18 +750,22 @@
     }
   });
 
-  async function loadPhotos() {
-    const queryFilter = {
-      ...state.filter,
-      favorites_only: Boolean(state.filter.favorites_only || state.stickyFav),
-    };
-    const photos = await invoke("get_photos", { filter: queryFilter });
-    state.photos = photos;
-    const validIds = new Set(photos.map((p) => p.id));
-    for (const id of Array.from(state.selectedIds)) {
-      if (!validIds.has(id)) state.selectedIds.delete(id);
-    }
+  function formatDayHeading(dayKey) {
+    if (!dayKey || dayKey === "Unknown") return "Unknown date";
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayKey);
+    if (!m) return dayKey;
+    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    if (Number.isNaN(dt.getTime())) return dayKey;
+    return dt.toLocaleDateString(undefined, {
+      weekday: "short",
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+    });
+  }
 
+  function renderGrid() {
+    const photos = state.photos;
     const countText = `${photos.length} ${photos.length === 1 ? "photo" : "photos"}`;
     el("view-count").textContent = countText;
     el("btn-slideshow").disabled = photos.length === 0;
@@ -699,6 +773,7 @@
     const grid = el("photo-grid");
     const empty = el("empty-state");
     grid.innerHTML = "";
+    const isSearching = Boolean((state.filter.search || "").trim());
 
     if (photos.length === 0) {
       empty.classList.remove("hidden");
@@ -707,14 +782,43 @@
     }
     empty.classList.add("hidden");
 
+    const dayCounts = state.groupByDay ? new Map() : null;
+    if (dayCounts) {
+      for (const p of photos) {
+        const dk = (p.taken_at || "").slice(0, 10) || "Unknown";
+        dayCounts.set(dk, (dayCounts.get(dk) || 0) + 1);
+      }
+    }
+
     const frag = document.createDocumentFragment();
+    let lastDay = null;
+
     photos.forEach((p, idx) => {
+      if (state.groupByDay) {
+        const dk = (p.taken_at || "").slice(0, 10) || "Unknown";
+        if (dk !== lastDay) {
+          lastDay = dk;
+          const hdr = document.createElement("div");
+          hdr.className = "day-header";
+          const title = document.createElement("span");
+          title.textContent = formatDayHeading(dk);
+          const cnt = document.createElement("span");
+          cnt.className = "day-count";
+          const n = dayCounts.get(dk) || 0;
+          cnt.textContent = `${n} ${n === 1 ? "photo" : "photos"}`;
+          hdr.appendChild(title);
+          hdr.appendChild(cnt);
+          frag.appendChild(hdr);
+        }
+      }
+
       const card = document.createElement("div");
       const isSel = state.selectedIds.has(p.id);
       card.className = `photo-card${isSel ? " selected" : ""}`;
       card.dataset.photoId = String(p.id);
       card.draggable = true;
-      card.title = `${p.filename}\n${p.taken_at}${p.tags?.length ? `\nTags: ${p.tags.join(", ")}` : ""}`;
+      const cap = (p.caption || "").trim();
+      card.title = `${p.filename}\n${p.taken_at}${cap ? `\n${cap}` : ""}${p.tags?.length ? `\nTags: ${p.tags.join(", ")}` : ""}`;
 
       const img = document.createElement("img");
       img.loading = "lazy";
@@ -744,6 +848,12 @@
       };
 
       card.appendChild(img);
+      if (isSearching && cap) {
+        const capEl = document.createElement("div");
+        capEl.className = "card-caption";
+        capEl.textContent = cap;
+        card.appendChild(capEl);
+      }
       card.appendChild(chk);
       card.appendChild(star);
 
@@ -778,6 +888,20 @@
     });
     grid.appendChild(frag);
     updateSelectionUI();
+  }
+
+  async function loadPhotos() {
+    const queryFilter = {
+      ...state.filter,
+      favorites_only: Boolean(state.filter.favorites_only || state.stickyFav),
+    };
+    const photos = await invoke("get_photos", { filter: queryFilter });
+    state.photos = photos;
+    const validIds = new Set(photos.map((p) => p.id));
+    for (const id of Array.from(state.selectedIds)) {
+      if (!validIds.has(id)) state.selectedIds.delete(id);
+    }
+    renderGrid();
   }
 
   // Lightbox & Slideshow
@@ -1232,6 +1356,16 @@
     if (!p) return;
     p.caption = e.target.value;
     el("lb-details").textContent = formatLbSummary(p);
+    const card = document.querySelector(`.photo-card[data-photo-id="${p.id}"]`);
+    if (card) {
+      const cap = (p.caption || "").trim();
+      card.title = `${p.filename}\n${p.taken_at}${cap ? `\n${cap}` : ""}${p.tags?.length ? `\nTags: ${p.tags.join(", ")}` : ""}`;
+      const capEl = card.querySelector(".card-caption");
+      if (capEl) {
+        if (cap) capEl.textContent = cap;
+        else capEl.remove();
+      }
+    }
     clearTimeout(captionSaveTimer);
     captionSaveTimer = setTimeout(() => {
       invoke("set_photo_caption", { photoId: p.id, caption: p.caption }).catch(() => {});
@@ -1442,6 +1576,173 @@
     if (e.target === el("folder-modal")) closeFolderManager();
   });
 
+  // Album Info / Edit Modal
+  let editingAlbumId = null;
+  let editingAlbumCoverId = null;
+
+  function renderAlbumCoverPicker(photos) {
+    const picker = el("alb-cover-picker");
+    picker.innerHTML = "";
+    if (!photos.length) {
+      const msg = document.createElement("div");
+      msg.className = "alb-cover-empty";
+      msg.textContent = "No photos in this album yet.";
+      picker.appendChild(msg);
+      return;
+    }
+    for (const p of photos) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `alb-cover-opt ${p.id === editingAlbumCoverId ? "selected" : ""}`;
+      btn.title = p.filename;
+      const img = document.createElement("img");
+      img.src = photoUrl("thumb", p.id);
+      img.alt = p.filename;
+      img.loading = "lazy";
+      btn.appendChild(img);
+      btn.onclick = () => {
+        editingAlbumCoverId = p.id;
+        renderAlbumCoverPicker(photos);
+      };
+      picker.appendChild(btn);
+    }
+  }
+
+  let albumPickerPhotos = [];
+  async function openAlbumModal(alb) {
+    if (!alb) return;
+    editingAlbumId = alb.id;
+    editingAlbumCoverId = alb.cover_photo_id ?? null;
+    el("alb-edit-name").value = alb.name || "";
+    el("alb-edit-date").value = alb.album_date || "";
+    el("alb-edit-loc").value = alb.location || "";
+    el("alb-edit-desc").value = alb.description || "";
+    el("alb-edit-err").textContent = "";
+    el("alb-cover-picker").innerHTML = '<div class="alb-cover-empty">Loading photos...</div>';
+    el("album-modal").classList.remove("hidden");
+
+    albumPickerPhotos = await invoke("get_photos", {
+      filter: { album_id: alb.id, hidden_only: false },
+    }).catch(() => []);
+    renderAlbumCoverPicker(albumPickerPhotos);
+  }
+
+  function closeAlbumModal() {
+    el("album-modal").classList.add("hidden");
+    editingAlbumId = null;
+    albumPickerPhotos = [];
+  }
+
+  el("btn-edit-album").onclick = () => {
+    if (state.filter.album_id == null) return;
+    const alb = state.albums.find((a) => a.id === state.filter.album_id);
+    if (alb) openAlbumModal(alb);
+  };
+  el("alb-close-x").onclick = closeAlbumModal;
+  el("alb-edit-cancel").onclick = closeAlbumModal;
+  el("album-modal").addEventListener("click", (e) => {
+    if (e.target === el("album-modal")) closeAlbumModal();
+  });
+  el("alb-cover-auto").onclick = () => {
+    editingAlbumCoverId = null;
+    renderAlbumCoverPicker(albumPickerPhotos);
+  };
+  el("alb-edit-save").onclick = async () => {
+    if (editingAlbumId == null) return;
+    const name = el("alb-edit-name").value.trim();
+    if (!name) {
+      el("alb-edit-err").textContent = "Please enter an album title.";
+      return;
+    }
+    try {
+      await invoke("update_album_meta", {
+        albumId: editingAlbumId,
+        name,
+        albumDate: el("alb-edit-date").value,
+        location: el("alb-edit-loc").value,
+        description: el("alb-edit-desc").value,
+      });
+      const updated = await invoke("set_album_cover", {
+        albumId: editingAlbumId,
+        photoId: editingAlbumCoverId,
+      });
+      const savedId = editingAlbumId;
+      closeAlbumModal();
+      await refreshSidebar();
+      if (state.filter.album_id === savedId) {
+        el("view-title").textContent = `Album: ${updated.name}`;
+        syncAlbumMetaBar();
+      }
+    } catch (err) {
+      el("alb-edit-err").textContent = String(err?.message || err);
+    }
+  };
+
+  // Portable Self-Updater (asks user before downloading/replacing)
+  let availableUpdate = null;
+
+  async function runUpdateCheck(manual = false) {
+    const fmStatus = el("fm-update-status");
+    const fmInstall = el("fm-update-install");
+    const fmCheck = el("fm-update-check");
+    if (manual) {
+      fmCheck.disabled = true;
+      fmStatus.textContent = "Checking GitHub Releases...";
+    }
+    try {
+      const info = await invoke("check_for_update");
+      availableUpdate = info;
+      if (info.has_update && info.download_url) {
+        fmStatus.textContent = `v${info.latest_version} available (current: v${info.current_version})`;
+        fmInstall.classList.remove("hidden");
+        const dismissed = sessionStorage.getItem("photauri.dismissedUpdate");
+        if (dismissed !== info.latest_version) {
+          el("update-banner-text").textContent =
+            `Photauri v${info.latest_version} is available (installed: v${info.current_version}).`;
+          el("update-banner").classList.remove("hidden");
+        }
+      } else {
+        fmInstall.classList.add("hidden");
+        if (manual) {
+          fmStatus.textContent = `Up to date (v${info.current_version})`;
+        }
+      }
+    } catch (err) {
+      if (manual) {
+        fmStatus.textContent = String(err?.message || err);
+      }
+    } finally {
+      if (manual) fmCheck.disabled = false;
+    }
+  }
+
+  async function triggerInstallUpdate(btn, statusEl) {
+    if (!availableUpdate?.download_url) return;
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.textContent = "Updating...";
+    if (statusEl) statusEl.textContent = "Downloading update & restarting...";
+    try {
+      await invoke("install_update", { downloadUrl: availableUpdate.download_url });
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = oldText;
+      if (statusEl) statusEl.textContent = String(err?.message || err);
+    }
+  }
+
+  el("fm-update-check").onclick = () => runUpdateCheck(true);
+  el("fm-update-install").onclick = () =>
+    triggerInstallUpdate(el("fm-update-install"), el("fm-update-status"));
+  el("btn-update-install").onclick = () =>
+    triggerInstallUpdate(el("btn-update-install"), el("update-banner-text"));
+  el("btn-update-later").onclick = () => {
+    if (availableUpdate?.latest_version) {
+      sessionStorage.setItem("photauri.dismissedUpdate", availableUpdate.latest_version);
+    }
+    el("update-banner").classList.add("hidden");
+  };
+
   let searchDebounce = null;
   el("search-input").addEventListener("input", (e) => {
     clearTimeout(searchDebounce);
@@ -1518,6 +1819,10 @@
 
     if (lbHidden) {
       if (!inInput && e.key === "Escape") {
+        if (!el("album-modal").classList.contains("hidden")) {
+          closeAlbumModal();
+          return;
+        }
         if (!el("folder-modal").classList.contains("hidden")) {
           closeFolderManager();
           return;
@@ -1621,5 +1926,6 @@
     await refreshSidebar();
     await loadPhotos();
     invoke("auto_scan_on_start").catch(() => {});
+    setTimeout(() => runUpdateCheck(false), 2500);
   })();
 })();

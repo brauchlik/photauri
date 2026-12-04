@@ -556,6 +556,16 @@ fn update_album_meta(
 }
 
 #[tauri::command]
+fn set_album_cover(
+    state: State<AppState>,
+    album_id: i64,
+    photo_id: Option<i64>,
+) -> Result<db::AlbumCount, String> {
+    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
+    db::set_album_cover(&conn, album_id, photo_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn delete_album(state: State<AppState>, album_id: i64) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
     db::delete_album(&conn, album_id).map_err(|e| e.to_string())
@@ -594,6 +604,191 @@ fn get_photo_properties(state: State<AppState>, photo_id: i64) -> Result<PhotoPr
     })
 }
 
+#[derive(serde::Serialize)]
+struct UpdateInfo {
+    current_version: String,
+    latest_version: String,
+    has_update: bool,
+    release_url: String,
+    download_url: Option<String>,
+    notes: String,
+}
+
+fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let pat = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((maj, min, pat))
+}
+
+fn silent_curl_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("curl.exe");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[tauri::command]
+async fn check_for_update() -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let out = silent_curl_command()
+            .args([
+                "-fsSL",
+                "-A",
+                "Photauri-Updater",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "12",
+                "https://api.github.com/repos/brauchlik/photauri/releases/latest",
+            ])
+            .output()
+            .map_err(|e| format!("Update check failed: {e}"))?;
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Could not reach GitHub Releases".into()
+            } else {
+                stderr
+            });
+        }
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid response: {e}"))?;
+        let tag_name = json["tag_name"].as_str().unwrap_or("").trim().to_string();
+        let latest = tag_name.trim_start_matches(['v', 'V']).to_string();
+        let release_url = json["html_url"]
+            .as_str()
+            .unwrap_or("https://github.com/brauchlik/photauri/releases")
+            .to_string();
+        let notes = json["body"].as_str().unwrap_or("").trim().to_string();
+
+        let download_url = json["assets"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find_map(|a| {
+                    let name = a["name"].as_str()?;
+                    if name.eq_ignore_ascii_case("photauri.exe") {
+                        a["browser_download_url"].as_str().map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+
+        let has_update = match (parse_semver(&current), parse_semver(&tag_name)) {
+            (Some(cur_v), Some(lat_v)) => lat_v > cur_v && download_url.is_some(),
+            _ => false,
+        };
+
+        Ok(UpdateInfo {
+            current_version: current,
+            latest_version: if latest.is_empty() {
+                tag_name
+            } else {
+                latest
+            },
+            has_update,
+            release_url,
+            download_url,
+            notes,
+        })
+    })
+    .await
+    .map_err(|e| format!("Update check failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
+    let allowed = download_url.starts_with("https://github.com/brauchlik/photauri/")
+        || download_url.starts_with("https://objects.githubusercontent.com/");
+    if !allowed {
+        return Err("Refusing update from unexpected host.".into());
+    }
+
+    let cur_exe = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        let cur_exe = std::env::current_exe().map_err(|e| format!("Exe path error: {e}"))?;
+        let tmp_exe = cur_exe.with_extension("exe.new");
+        let old_exe = cur_exe.with_extension("exe.old");
+        let _ = fs::remove_file(&tmp_exe);
+
+        let out = silent_curl_command()
+            .args([
+                "-fSL",
+                "-A",
+                "Photauri-Updater",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "120",
+                "-o",
+            ])
+            .arg(&tmp_exe)
+            .arg(&download_url)
+            .output()
+            .map_err(|e| format!("Download failed: {e}"))?;
+
+        if !out.status.success() {
+            let _ = fs::remove_file(&tmp_exe);
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Download failed".into()
+            } else {
+                stderr
+            });
+        }
+
+        // Verify downloaded binary is a real PE executable (> 1 MB, starts with MZ)
+        let meta = fs::metadata(&tmp_exe).map_err(|e| format!("Verify failed: {e}"))?;
+        if meta.len() < 1_000_000 {
+            let _ = fs::remove_file(&tmp_exe);
+            return Err("Downloaded update looks incomplete.".into());
+        }
+        let mut hdr = [0u8; 2];
+        if let Ok(mut f) = fs::File::open(&tmp_exe) {
+            use std::io::Read;
+            let _ = f.read_exact(&mut hdr);
+        }
+        if &hdr != b"MZ" {
+            let _ = fs::remove_file(&tmp_exe);
+            return Err("Downloaded file is not a valid Windows executable.".into());
+        }
+
+        let _ = fs::remove_file(&old_exe);
+        fs::rename(&cur_exe, &old_exe).map_err(|e| {
+            let _ = fs::remove_file(&tmp_exe);
+            format!("Could not stage current executable: {e}")
+        })?;
+
+        if let Err(e) = fs::rename(&tmp_exe, &cur_exe) {
+            let _ = fs::rename(&old_exe, &cur_exe);
+            let _ = fs::remove_file(&tmp_exe);
+            return Err(format!("Could not install update: {e}"));
+        }
+
+        std::process::Command::new(&cur_exe)
+            .spawn()
+            .map_err(|e| format!("Updated, but relaunch failed: {e}"))?;
+
+        Ok(cur_exe)
+    })
+    .await
+    .map_err(|e| format!("Update failed: {e}"))??;
+
+    let _ = cur_exe;
+    app.exit(0);
+    Ok(())
+}
+
 #[tauri::command]
 fn reveal_in_explorer(state: State<AppState>, photo_id: i64) -> Result<(), String> {
     let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
@@ -628,6 +823,9 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            if let Ok(cur_exe) = std::env::current_exe() {
+                let _ = fs::remove_file(cur_exe.with_extension("exe.old"));
+            }
             let default_dir = app.path().app_local_data_dir()?;
             let data_dir = resolve_data_dir(&default_dir);
             fs::create_dir_all(&data_dir)?;
@@ -717,12 +915,27 @@ pub fn run() {
             reset_data_dir,
             create_album,
             update_album_meta,
+            set_album_cover,
             delete_album,
             add_photos_to_album,
             remove_photos_from_album,
             get_photo_properties,
+            check_for_update,
+            install_update,
             reveal_in_explorer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_semver;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix() {
+        assert!(parse_semver("v0.2.0").unwrap() > parse_semver("0.1.0").unwrap());
+        assert!(parse_semver("0.1.0").unwrap() == parse_semver("v0.1.0").unwrap());
+        assert!(parse_semver("v0.10.0").unwrap() > parse_semver("v0.2.9").unwrap());
+    }
 }

@@ -44,6 +44,7 @@ pub struct AlbumCount {
     pub album_date: String,
     pub location: String,
     pub description: String,
+    pub cover_photo_id: Option<i64>,
     pub count: i64,
 }
 
@@ -176,6 +177,7 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
              album_date TEXT NOT NULL DEFAULT '',
              location TEXT NOT NULL DEFAULT '',
              description TEXT NOT NULL DEFAULT '',
+             cover_photo_id INTEGER,
              created_at INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS album_photos (
@@ -229,6 +231,7 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
             ("album_date", "ALTER TABLE albums ADD COLUMN album_date TEXT NOT NULL DEFAULT ''"),
             ("location", "ALTER TABLE albums ADD COLUMN location TEXT NOT NULL DEFAULT ''"),
             ("description", "ALTER TABLE albums ADD COLUMN description TEXT NOT NULL DEFAULT ''"),
+            ("cover_photo_id", "ALTER TABLE albums ADD COLUMN cover_photo_id INTEGER"),
         ],
     )?;
     // Strip stale EXIF placeholder captions made solely of quotes/commas/whitespace
@@ -469,7 +472,19 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
         .collect::<Result<Vec<_>>>()?;
 
     let mut a_stmt = conn.prepare(
-        "SELECT a.id, a.name, a.album_date, a.location, a.description, COUNT(p.id) AS cnt
+        "SELECT a.id, a.name, a.album_date, a.location, a.description,
+                COALESCE(
+                    (SELECT p_cov.id FROM photos p_cov
+                     JOIN album_photos ap_cov ON ap_cov.photo_id = p_cov.id
+                     WHERE ap_cov.album_id = a.id AND p_cov.id = a.cover_photo_id AND p_cov.is_hidden = 0
+                     LIMIT 1),
+                    (SELECT ap2.photo_id FROM album_photos ap2
+                     JOIN photos p2 ON p2.id = ap2.photo_id AND p2.is_hidden = 0
+                     WHERE ap2.album_id = a.id
+                     ORDER BY p2.taken_at DESC, p2.filename ASC
+                     LIMIT 1)
+                ) AS cover_id,
+                COUNT(p.id) AS cnt
          FROM albums a
          LEFT JOIN album_photos ap ON ap.album_id = a.id
          LEFT JOIN photos p ON p.id = ap.photo_id AND p.is_hidden = 0
@@ -484,7 +499,8 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
                 album_date: r.get(2)?,
                 location: r.get(3)?,
                 description: r.get(4)?,
-                count: r.get(5)?,
+                cover_photo_id: r.get(5)?,
+                count: r.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>>>()?;
@@ -760,6 +776,40 @@ pub fn mark_photo_saved(
     Ok(())
 }
 
+fn fetch_album_by_where(conn: &Connection, where_clause: &str, param: &dyn rusqlite::ToSql) -> Result<AlbumCount> {
+    let sql = format!(
+        "SELECT a.id, a.name, a.album_date, a.location, a.description,
+                COALESCE(
+                    (SELECT p_cov.id FROM photos p_cov
+                     JOIN album_photos ap_cov ON ap_cov.photo_id = p_cov.id
+                     WHERE ap_cov.album_id = a.id AND p_cov.id = a.cover_photo_id AND p_cov.is_hidden = 0
+                     LIMIT 1),
+                    (SELECT ap2.photo_id FROM album_photos ap2
+                     JOIN photos p2 ON p2.id = ap2.photo_id AND p2.is_hidden = 0
+                     WHERE ap2.album_id = a.id
+                     ORDER BY p2.taken_at DESC, p2.filename ASC
+                     LIMIT 1)
+                ) AS cover_id,
+                COUNT(p.id) AS cnt
+         FROM albums a
+         LEFT JOIN album_photos ap ON ap.album_id = a.id
+         LEFT JOIN photos p ON p.id = ap.photo_id AND p.is_hidden = 0
+         WHERE {where_clause}
+         GROUP BY a.id"
+    );
+    conn.query_row(&sql, [param], |r| {
+        Ok(AlbumCount {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            album_date: r.get(2)?,
+            location: r.get(3)?,
+            description: r.get(4)?,
+            cover_photo_id: r.get(5)?,
+            count: r.get(6)?,
+        })
+    })
+}
+
 pub fn create_album(conn: &Connection, name: &str) -> Result<AlbumCount> {
     let clean = name.trim();
     if clean.is_empty() {
@@ -770,25 +820,7 @@ pub fn create_album(conn: &Connection, name: &str) -> Result<AlbumCount> {
         "INSERT OR IGNORE INTO albums (name, created_at) VALUES (?1, ?2)",
         params![clean, now],
     )?;
-    conn.query_row(
-        "SELECT a.id, a.name, a.album_date, a.location, a.description, COUNT(p.id)
-         FROM albums a
-         LEFT JOIN album_photos ap ON ap.album_id = a.id
-         LEFT JOIN photos p ON p.id = ap.photo_id AND p.is_hidden = 0
-         WHERE a.name = ?1
-         GROUP BY a.id",
-        params![clean],
-        |r| {
-            Ok(AlbumCount {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                album_date: r.get(2)?,
-                location: r.get(3)?,
-                description: r.get(4)?,
-                count: r.get(5)?,
-            })
-        },
-    )
+    fetch_album_by_where(conn, "a.name = ?1", &clean)
 }
 
 pub fn update_album_meta(
@@ -807,25 +839,22 @@ pub fn update_album_meta(
         "UPDATE albums SET name = ?1, album_date = ?2, location = ?3, description = ?4 WHERE id = ?5",
         params![clean_name, album_date.trim(), location.trim(), description.trim(), album_id],
     )?;
-    conn.query_row(
-        "SELECT a.id, a.name, a.album_date, a.location, a.description, COUNT(p.id)
-         FROM albums a
-         LEFT JOIN album_photos ap ON ap.album_id = a.id
-         LEFT JOIN photos p ON p.id = ap.photo_id AND p.is_hidden = 0
-         WHERE a.id = ?1
-         GROUP BY a.id",
-        params![album_id],
-        |r| {
-            Ok(AlbumCount {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                album_date: r.get(2)?,
-                location: r.get(3)?,
-                description: r.get(4)?,
-                count: r.get(5)?,
-            })
-        },
-    )
+    fetch_album_by_where(conn, "a.id = ?1", &album_id)
+}
+
+pub fn set_album_cover(conn: &Connection, album_id: i64, photo_id: Option<i64>) -> Result<AlbumCount> {
+    if let Some(pid) = photo_id {
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT OR IGNORE INTO album_photos (album_id, photo_id, added_at) VALUES (?1, ?2, ?3)",
+            params![album_id, pid, now],
+        )?;
+    }
+    conn.execute(
+        "UPDATE albums SET cover_photo_id = ?1 WHERE id = ?2",
+        params![photo_id, album_id],
+    )?;
+    fetch_album_by_where(conn, "a.id = ?1", &album_id)
 }
 
 pub fn delete_album(conn: &Connection, album_id: i64) -> Result<()> {
@@ -966,8 +995,12 @@ mod tests {
         let updated_alb = update_album_meta(&conn, alb.id, "Südafrika", "2026-07", "Kapstadt", "Beste Shots").unwrap();
         assert_eq!(updated_alb.location, "Kapstadt");
         assert_eq!(add_photos_to_album(&conn, alb.id, &[1, 2]).unwrap(), 2);
+        let with_cover = set_album_cover(&conn, alb.id, Some(2)).unwrap();
+        assert_eq!(with_cover.cover_photo_id, Some(2));
         assert_eq!(remove_photos_from_album(&conn, alb.id, &[2]).unwrap(), 1);
-        assert_eq!(get_sidebar_tree(&conn).unwrap().albums[0].count, 1);
+        let tree_alb = &get_sidebar_tree(&conn).unwrap().albums[0];
+        assert_eq!(tree_alb.count, 1);
+        assert_eq!(tree_alb.cover_photo_id, Some(1));
         delete_album(&conn, alb.id).unwrap();
 
         assert_eq!(get_roots_for_auto_scan(&conn).unwrap().len(), 1);

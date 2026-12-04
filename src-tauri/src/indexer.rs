@@ -55,6 +55,19 @@ struct ExifInfo {
     caption: String,
 }
 
+pub fn should_skip_dir(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    s.starts_with('.')
+        || s.starts_with('#')
+        || s.starts_with('@')
+        || s.starts_with('$')
+        || s.eq_ignore_ascii_case("System Volume Information")
+        || s.eq_ignore_ascii_case("__MACOSX")
+        || s.eq_ignore_ascii_case("lost+found")
+}
+
 pub fn is_supported_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -636,11 +649,8 @@ pub fn scan_root_with_progress(
             }
             let path = entry.path();
             if ft.is_dir() {
-                let dir_name = entry.file_name();
-                if let Some(s) = dir_name.to_str() {
-                    if s.eq_ignore_ascii_case(".picasaoriginals") || s.eq_ignore_ascii_case(".originals") {
-                        continue;
-                    }
+                if should_skip_dir(&entry.file_name()) {
+                    continue;
                 }
                 subdirs.push(path);
                 continue;
@@ -911,10 +921,8 @@ pub fn import_folder_with_progress(
             }
             let p = entry.path();
             if ft.is_dir() {
-                if let Some(s) = entry.file_name().to_str() {
-                    if s.eq_ignore_ascii_case(".picasaoriginals") || s.eq_ignore_ascii_case(".originals") {
-                        continue;
-                    }
+                if should_skip_dir(&entry.file_name()) {
+                    continue;
                 }
                 subdirs.push(p);
                 continue;
@@ -1093,6 +1101,13 @@ mod tests {
         let img = image::RgbImage::from_pixel(16, 16, image::Rgb([120, 140, 160]));
         img.save(sub1.join("a.jpg")).unwrap();
         img.save(sub2.join("b.jpg")).unwrap();
+
+        // Excluded system / dot / recycle / NAS directories must be ignored
+        for ignored in [".picasaoriginals", ".hidden", "#recycle", "@eaDir", "$RECYCLE.BIN"] {
+            let d = photos_dir.join(ignored);
+            fs::create_dir_all(&d).unwrap();
+            img.save(d.join("skip.jpg")).unwrap();
+        }
 
         let db_path = base.join("library.db");
         let thumbs_dir = base.join("thumbs");

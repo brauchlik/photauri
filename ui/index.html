@@ -36,6 +36,14 @@
       </div>
     </header>
 
+    <div id="update-banner" class="update-banner hidden">
+      <span id="update-banner-text" class="update-banner-text"></span>
+      <div class="update-banner-actions">
+        <button id="btn-update-install" class="btn btn-sm btn-primary">Update &amp; Restart</button>
+        <button id="btn-update-later" class="btn btn-sm">Later</button>
+      </div>
+    </div>
+
     <div id="progress-wrap" class="progress-wrap hidden">
       <div class="progress-track">
         <div id="progress-fill" class="progress-fill"></div>
@@ -100,9 +108,11 @@
         </div>
 
         <div id="album-meta-bar" class="album-meta-bar hidden">
+          <img id="alb-cover-img" class="alb-cover-thumb hidden" alt="Album cover" title="Album cover — click to edit album" />
           <input id="alb-date" class="alb-meta-input alb-meta-sm" type="text" placeholder="Date (e.g. 2026-07)" />
           <input id="alb-loc" class="alb-meta-input alb-meta-sm" type="text" placeholder="Location (e.g. Cape Town)" />
           <input id="alb-desc" class="alb-meta-input alb-meta-grow" type="text" placeholder="Album description..." />
+          <button id="btn-edit-album" class="btn btn-sm" title="Edit album title, description &amp; cover">Edit Album...</button>
         </div>
 
         <div id="empty-state" class="empty-state hidden">
@@ -121,6 +131,7 @@
         <button id="btn-clear-sel" class="status-btn hidden" title="Clear selection (Esc)">Clear selection</button>
       </div>
       <div class="status-controls">
+        <button id="btn-group-day" class="status-btn" title="Group gallery photos by day">Group by day</button>
         <button id="btn-sort" class="status-btn" title="Toggle sort order">↓ Newest</button>
         <label class="thumb-slider-wrap" for="thumb-size">
           <span>Size</span>
@@ -164,6 +175,16 @@
           <button id="fm-datadir-reset" class="btn btn-sm" title="Reset to default folder">Default</button>
         </div>
       </div>
+      <div class="fm-datadir">
+        <div class="fm-datadir-info">
+          <span class="fm-datadir-label">Updates (GitHub Releases):</span>
+          <span id="fm-update-status" class="fm-datadir-sub"></span>
+        </div>
+        <div class="fm-actions">
+          <button id="fm-update-check" class="btn btn-sm">Check for Updates</button>
+          <button id="fm-update-install" class="btn btn-sm btn-primary hidden">Update &amp; Restart</button>
+        </div>
+      </div>
       <div class="modal-foot">
         <div class="fm-actions">
           <button id="fm-add" class="btn btn-primary">+ Folder</button>
@@ -171,6 +192,50 @@
           <button id="btn-rescan" class="btn">Rescan all</button>
         </div>
         <button id="fm-close" class="btn">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Album Modal -->
+  <div id="album-modal" class="modal-backdrop hidden">
+    <div class="modal-card album-modal-card">
+      <div class="modal-head">
+        <span>Edit Album</span>
+        <button id="alb-close-x" class="lb-editor-close" title="Close">✕</button>
+      </div>
+      <div class="alb-edit-body">
+        <div class="alb-edit-row">
+          <label class="alb-edit-label" for="alb-edit-name">Title</label>
+          <input id="alb-edit-name" class="alb-meta-input" type="text" placeholder="Album title..." />
+        </div>
+        <div class="alb-edit-grid2">
+          <div class="alb-edit-row">
+            <label class="alb-edit-label" for="alb-edit-date">Date</label>
+            <input id="alb-edit-date" class="alb-meta-input" type="text" placeholder="e.g. 2026-07" />
+          </div>
+          <div class="alb-edit-row">
+            <label class="alb-edit-label" for="alb-edit-loc">Location</label>
+            <input id="alb-edit-loc" class="alb-meta-input" type="text" placeholder="e.g. Cape Town" />
+          </div>
+        </div>
+        <div class="alb-edit-row">
+          <label class="alb-edit-label" for="alb-edit-desc">Description</label>
+          <textarea id="alb-edit-desc" class="lb-caption-input" rows="2" placeholder="Album description..."></textarea>
+        </div>
+        <div class="alb-edit-row">
+          <div class="alb-cover-head">
+            <span class="alb-edit-label">Cover image</span>
+            <button id="alb-cover-auto" class="btn btn-sm" type="button">Auto (latest)</button>
+          </div>
+          <div id="alb-cover-picker" class="alb-cover-picker"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="alb-edit-err" class="fm-datadir-sub"></span>
+        <div class="fm-actions">
+          <button id="alb-edit-cancel" class="btn">Cancel</button>
+          <button id="alb-edit-save" class="btn btn-primary">Save</button>
+        </div>
       </div>
     </div>
   </div>
