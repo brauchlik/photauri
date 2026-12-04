@@ -322,9 +322,10 @@
       label.textContent = a.name;
 
       const right = document.createElement("span");
-      right.style.display = "inline-flex";
-      right.style.alignItems = "center";
-      right.style.gap = "5px";
+      right.className = "album-right";
+
+      const actions = document.createElement("span");
+      actions.className = "album-actions";
 
       const cnt = document.createElement("span");
       cnt.className = "count";
@@ -354,9 +355,10 @@
         }
       };
 
+      actions.appendChild(editBtn);
+      actions.appendChild(del);
+      right.appendChild(actions);
       right.appendChild(cnt);
-      right.appendChild(editBtn);
-      right.appendChild(del);
       row.appendChild(label);
       row.appendChild(right);
 
