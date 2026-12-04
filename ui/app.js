@@ -29,6 +29,8 @@
     photos: [],
     allTags: [],
     albums: [],
+    years: [],
+    folderTree: null,
     roots: [],
     settings: { main_root_id: null, import_pattern: "{yyyy}/{yyyy}-{MM}" },
     photoCacheBust: new Map(),
@@ -42,6 +44,7 @@
     collapsedSections: new Set(JSON.parse(localStorage.getItem("fotokiste.collapsedSections") || "[]")),
     stickyFav: false,
     groupByDay: localStorage.getItem("fotokiste.groupByDay") === "1",
+    folderViewMode: localStorage.getItem("fotokiste.folderViewMode") || "photos",
     lightboxIndex: -1,
     slideshowTimer: null,
     pipetteMode: false,
@@ -228,6 +231,8 @@
     el("nav-all").classList.toggle("active", state.activeKey === "all");
     el("nav-favs").classList.toggle("active", state.activeKey === "favs");
     el("nav-hidden").classList.toggle("active", state.activeKey === "hidden");
+    el("nav-albums-head")?.classList.toggle("active", state.activeKey === "albums-overview");
+    el("nav-folders-head")?.classList.toggle("active", state.activeKey === "folders-overview");
 
     // Years & Months
     const yearsTree = el("years-tree");
@@ -314,22 +319,7 @@
 
       const label = document.createElement("span");
       label.className = "nav-label";
-      label.style.display = "inline-flex";
-      label.style.alignItems = "center";
-      label.style.gap = "7px";
-      if (a.cover_photo_id != null) {
-        const cov = document.createElement("img");
-        cov.className = "album-cover-mini";
-        cov.src = photoUrl("thumb", a.cover_photo_id);
-        cov.alt = "";
-        cov.loading = "lazy";
-        label.appendChild(cov);
-      }
-      const nameSpan = document.createElement("span");
-      nameSpan.style.overflow = "hidden";
-      nameSpan.style.textOverflow = "ellipsis";
-      nameSpan.textContent = a.name;
-      label.appendChild(nameSpan);
+      label.textContent = a.name;
 
       const right = document.createElement("span");
       right.style.display = "inline-flex";
@@ -360,6 +350,7 @@
           await selectFilter("all", { year: null, month: null, folder_rel: null, favorites_only: false, tag: null, album_id: null }, "All Photos");
         } else {
           await refreshSidebar();
+          if (state.activeKey === "albums-overview") await loadPhotos();
         }
       };
 
@@ -403,7 +394,7 @@
     // Hierarchical collapsible Folders tree
     const foldersTree = el("folders-tree");
     foldersTree.innerHTML = "";
-    const rootNode = { name: "", fullPath: "", totalCount: 0, children: new Map() };
+    const rootNode = { name: "", fullPath: "", totalCount: 0, coverPhotoId: null, children: new Map() };
     for (const f of tree.folders) {
       const parts = f.folder_rel.split("/").filter(Boolean);
       let cur = rootNode;
@@ -411,12 +402,23 @@
       for (const part of parts) {
         acc = acc ? `${acc}/${part}` : part;
         if (!cur.children.has(part)) {
-          cur.children.set(part, { name: part, fullPath: acc, totalCount: 0, children: new Map() });
+          cur.children.set(part, {
+            name: part,
+            fullPath: acc,
+            totalCount: 0,
+            coverPhotoId: null,
+            children: new Map(),
+          });
         }
         cur = cur.children.get(part);
         cur.totalCount += f.count;
+        if (cur.coverPhotoId == null && f.cover_photo_id != null) {
+          cur.coverPhotoId = f.cover_photo_id;
+        }
       }
     }
+    state.years = tree.years || [];
+    state.folderTree = rootNode;
 
     if (!state.didAutoExpandFolders && rootNode.children.size > 0) {
       if (rootNode.children.size <= 3) {
@@ -538,15 +540,54 @@
     });
   }
   applySectionCollapseUI();
+  function setSectionCollapsed(key, collapsed) {
+    if (collapsed) state.collapsedSections.add(key);
+    else state.collapsedSections.delete(key);
+    localStorage.setItem("fotokiste.collapsedSections", JSON.stringify(Array.from(state.collapsedSections)));
+    applySectionCollapseUI();
+  }
   document.querySelectorAll(".nav-section-toggle[data-toggle]").forEach((hdr) => {
     hdr.onclick = () => {
       const key = hdr.dataset.toggle;
-      if (state.collapsedSections.has(key)) state.collapsedSections.delete(key);
-      else state.collapsedSections.add(key);
-      localStorage.setItem("fotokiste.collapsedSections", JSON.stringify(Array.from(state.collapsedSections)));
-      applySectionCollapseUI();
+      setSectionCollapsed(key, !state.collapsedSections.has(key));
     };
   });
+  el("nav-albums-head").onclick = (e) => {
+    e.stopPropagation();
+    setSectionCollapsed("albums", false);
+    selectFilter(
+      "albums-overview",
+      { year: null, month: null, folder_rel: null, favorites_only: false, tag: null, album_id: null },
+      "Albums"
+    );
+  };
+  el("nav-folders-head").onclick = (e) => {
+    e.stopPropagation();
+    setSectionCollapsed("folders", false);
+    selectFilter(
+      "folders-overview",
+      { year: null, month: null, folder_rel: null, favorites_only: false, tag: null, album_id: null },
+      "Folders"
+    );
+  };
+
+  function updateViewModeButtons() {
+    el("mode-photos").classList.toggle("active", state.folderViewMode === "photos");
+    el("mode-folders").classList.toggle("active", state.folderViewMode === "folders");
+  }
+  updateViewModeButtons();
+  el("mode-photos").onclick = () => {
+    state.folderViewMode = "photos";
+    localStorage.setItem("fotokiste.folderViewMode", "photos");
+    updateViewModeButtons();
+    loadPhotos();
+  };
+  el("mode-folders").onclick = () => {
+    state.folderViewMode = "folders";
+    localStorage.setItem("fotokiste.folderViewMode", "folders");
+    updateViewModeButtons();
+    loadPhotos();
+  };
 
   el("album-new-input").addEventListener("keydown", async (e) => {
     if (e.key === "Enter") {
@@ -563,6 +604,7 @@
       } else {
         await refreshSidebar();
       }
+      if (state.activeKey === "albums-overview") await loadPhotos();
     } else if (e.key === "Escape") {
       state.pendingAlbumPhotoIds = null;
       el("album-new-row").classList.add("hidden");
@@ -769,10 +811,244 @@
     });
   }
 
-  function renderGrid() {
+  let loadingTimer = null;
+  function setGridLoading(active) {
+    const main = document.querySelector(".main-area");
+    const sp = el("view-spinner");
+    clearTimeout(loadingTimer);
+    if (active) {
+      loadingTimer = setTimeout(() => {
+        sp.classList.remove("hidden");
+        main?.classList.add("is-loading");
+      }, 120);
+    } else {
+      sp.classList.add("hidden");
+      main?.classList.remove("is-loading");
+    }
+  }
+
+  function sortedFolderChildren(node) {
+    if (!node?.children) return [];
+    return Array.from(node.children.values()).sort((a, b) =>
+      b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: "base" })
+    );
+  }
+
+  function findFolderNode(fullPath) {
+    if (!state.folderTree || !fullPath) return null;
+    let cur = state.folderTree;
+    for (const part of fullPath.split("/").filter(Boolean)) {
+      cur = cur.children.get(part);
+      if (!cur) return null;
+    }
+    return cur;
+  }
+
+  function getSubcollectionsForView() {
+    const searching = Boolean((state.filter.search || "").trim());
+    if (state.activeKey === "albums-overview") {
+      return { kind: "albums", items: state.albums, showToggle: false };
+    }
+    if (searching || state.filter.hidden_only || state.stickyFav) {
+      return null;
+    }
+    if (state.activeKey === "folders-overview") {
+      return { kind: "folders", items: sortedFolderChildren(state.folderTree), showToggle: true, parentFolder: "" };
+    }
+    if (state.filter.folder_rel) {
+      const node = findFolderNode(state.filter.folder_rel);
+      const children = sortedFolderChildren(node);
+      if (children.length > 0) {
+        return { kind: "folders", items: children, showToggle: true, parentFolder: node.fullPath };
+      }
+    }
+    if (state.filter.year != null && state.filter.month == null) {
+      const y = state.years.find((yr) => yr.year === state.filter.year);
+      if (y?.months?.length > 0) {
+        return { kind: "months", items: y.months, year: y.year, showToggle: true };
+      }
+    }
+    return null;
+  }
+
+  function renderCollectionGrid(sub) {
+    const colGrid = el("collection-grid");
+    colGrid.innerHTML = "";
+    if (!sub || sub.items.length === 0) {
+      colGrid.classList.add("hidden");
+      return 0;
+    }
+    colGrid.classList.remove("hidden");
+    const frag = document.createDocumentFragment();
+
+    for (const item of sub.items) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "collection-card";
+
+      const thumb = document.createElement("div");
+      thumb.className = "collection-thumb";
+      const coverId = sub.kind === "folders" ? item.coverPhotoId : item.cover_photo_id;
+      if (coverId != null) {
+        const img = document.createElement("img");
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.src = photoUrl("thumb", coverId);
+        img.alt = "";
+        thumb.appendChild(img);
+      } else {
+        thumb.textContent = sub.kind === "albums" ? "▤" : "📁";
+      }
+
+      const info = document.createElement("div");
+      info.className = "collection-info";
+      const title = document.createElement("div");
+      title.className = "collection-title";
+      const subText = document.createElement("div");
+      subText.className = "collection-sub";
+
+      if (sub.kind === "albums") {
+        title.textContent = item.name;
+        const metaBits = [item.album_date, item.location, `${item.count} ${item.count === 1 ? "photo" : "photos"}`].filter(Boolean);
+        subText.textContent = metaBits.join(" · ");
+        card.onclick = () => {
+          selectFilter(
+            `alb:${item.id}`,
+            { year: null, month: null, folder_rel: null, favorites_only: false, tag: null, album_id: item.id },
+            `Album: ${item.name}`
+          );
+        };
+        const editBtn = document.createElement("span");
+        editBtn.className = "collection-edit-btn";
+        editBtn.title = "Edit album info & cover";
+        editBtn.textContent = "✎";
+        editBtn.onclick = (e) => {
+          e.stopPropagation();
+          openAlbumModal(item);
+        };
+        card.appendChild(editBtn);
+      } else if (sub.kind === "folders") {
+        title.textContent = item.name;
+        const subCount = item.children?.size || 0;
+        const cntLabel = `${item.totalCount} ${item.totalCount === 1 ? "photo" : "photos"}`;
+        subText.textContent = subCount > 0 ? `${subCount} subfolders · ${cntLabel}` : cntLabel;
+        card.onclick = () => {
+          state.expandedFolders.add(item.fullPath);
+          selectFilter(
+            `f:${item.fullPath}`,
+            { year: null, month: null, folder_rel: item.fullPath, favorites_only: false, tag: null, album_id: null },
+            item.fullPath
+          );
+        };
+      } else if (sub.kind === "months") {
+        title.textContent = `${MONTH_NAMES[item.month] || item.month} ${sub.year}`;
+        subText.textContent = `${item.count} ${item.count === 1 ? "photo" : "photos"}`;
+        card.onclick = () => {
+          state.expandedYears.add(sub.year);
+          selectFilter(
+            `ym:${sub.year}-${item.month}`,
+            { year: sub.year, month: item.month, folder_rel: null, favorites_only: false, tag: null, album_id: null },
+            `${sub.year} · ${MONTH_NAMES[item.month] || item.month}`
+          );
+        };
+      }
+
+      info.appendChild(title);
+      info.appendChild(subText);
+      card.appendChild(thumb);
+      card.appendChild(info);
+      frag.appendChild(card);
+    }
+
+    colGrid.appendChild(frag);
+    return sub.items.length;
+  }
+
+  function createPhotoCard(p, idx, isSearching) {
+    const card = document.createElement("div");
+    const isSel = state.selectedIds.has(p.id);
+    card.className = `photo-card${isSel ? " selected" : ""}`;
+    card.dataset.photoId = String(p.id);
+    card.draggable = true;
+    const cap = (p.caption || "").trim();
+    card.title = `${p.filename}\n${p.taken_at}${cap ? `\n${cap}` : ""}${p.tags?.length ? `\nTags: ${p.tags.join(", ")}` : ""}`;
+
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.crossOrigin = "anonymous";
+    img.src = photoUrl("thumb", p.id);
+    img.alt = p.filename;
+    const wbFilter = ensureWbFilter(p.id, p.wb_r ?? 1, p.wb_g ?? 1, p.wb_b ?? 1);
+    if (wbFilter) img.style.filter = wbFilter;
+
+    const chk = document.createElement("button");
+    chk.className = "card-check";
+    chk.title = "Select (Click / Shift+Click)";
+    chk.textContent = isSel ? "✓" : "";
+    chk.onclick = (e) => {
+      e.stopPropagation();
+      toggleSelectionAt(idx, { range: e.shiftKey });
+    };
+
+    const star = document.createElement("button");
+    star.className = `card-fav ${p.is_favorite ? "is-fav" : ""}`;
+    star.title = "Favorite (F)";
+    star.textContent = p.is_favorite ? "★" : "☆";
+    star.onclick = (e) => {
+      e.stopPropagation();
+      toggleFavoriteOnPhoto(p, star);
+    };
+
+    card.appendChild(img);
+    if (isSearching && cap) {
+      const capEl = document.createElement("div");
+      capEl.className = "card-caption";
+      capEl.textContent = cap;
+      card.appendChild(capEl);
+    }
+    card.appendChild(chk);
+    card.appendChild(star);
+
+    card.onclick = (e) => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey || state.selectedIds.size > 0) {
+        toggleSelectionAt(idx, { range: e.shiftKey });
+      } else {
+        openLightbox(idx, false);
+      }
+    };
+
+    card.ondblclick = () => openLightbox(idx, false);
+
+    card.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      if (!state.selectedIds.has(p.id)) {
+        state.selectedIds.clear();
+        state.selectedIds.add(p.id);
+        state.lastSelectedIdx = idx;
+        updateSelectionUI();
+      }
+      openCtxMenu(e.clientX, e.clientY, p, idx);
+    });
+
+    card.addEventListener("dragstart", (e) => {
+      const ids = state.selectedIds.has(p.id) ? Array.from(state.selectedIds) : [p.id];
+      e.dataTransfer?.setData("application/x-fotokiste-ids", JSON.stringify(ids));
+      if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
+    });
+
+    return card;
+  }
+
+  let gridRenderSeq = 0;
+  function renderGrid({ collectionMode = false, collectionCount = 0 } = {}) {
+    const renderId = ++gridRenderSeq;
     const photos = state.photos;
-    const countText = `${photos.length} ${photos.length === 1 ? "photo" : "photos"}`;
-    el("view-count").textContent = countText;
+    if (!collectionMode) {
+      el("view-count").textContent = `${photos.length} ${photos.length === 1 ? "photo" : "photos"}`;
+    } else if (photos.length > 0) {
+      el("view-count").textContent = `${collectionCount} items · ${photos.length} ${photos.length === 1 ? "photo" : "photos"}`;
+    }
     el("btn-slideshow").disabled = photos.length === 0;
 
     const grid = el("photo-grid");
@@ -781,7 +1057,7 @@
     const isSearching = Boolean((state.filter.search || "").trim());
 
     if (photos.length === 0) {
-      empty.classList.remove("hidden");
+      empty.classList.toggle("hidden", collectionMode && collectionCount > 0);
       updateSelectionUI();
       return;
     }
@@ -800,139 +1076,124 @@
       }
     }
 
-    const frag = document.createDocumentFragment();
     let lastDay = null;
+    let cursor = 0;
+    const FIRST_CHUNK = 120;
+    const NEXT_CHUNK = 240;
 
-    photos.forEach((p, idx) => {
-      if (state.groupByDay) {
-        const dk = (p.taken_at || "").slice(0, 10) || "Unknown";
-        if (dk !== lastDay) {
-          lastDay = dk;
-          const ids = dayBuckets.get(dk) || [];
-          const hdr = document.createElement("div");
-          hdr.className = "day-header";
-          const title = document.createElement("span");
-          title.textContent = formatDayHeading(dk);
+    function appendBatch(limit) {
+      if (renderId !== gridRenderSeq) return;
+      const frag = document.createDocumentFragment();
+      let rendered = 0;
+      while (cursor < photos.length && rendered < limit) {
+        const idx = cursor++;
+        const p = photos[idx];
+        if (state.groupByDay) {
+          const dk = (p.taken_at || "").slice(0, 10) || "Unknown";
+          if (dk !== lastDay) {
+            lastDay = dk;
+            const ids = dayBuckets.get(dk) || [];
+            const hdr = document.createElement("div");
+            hdr.className = "day-header";
+            const title = document.createElement("span");
+            title.textContent = formatDayHeading(dk);
 
-          const meta = document.createElement("span");
-          meta.className = "day-meta";
+            const meta = document.createElement("span");
+            meta.className = "day-meta";
 
-          const selBtn = document.createElement("button");
-          selBtn.type = "button";
-          selBtn.className = "day-select-btn";
-          selBtn._dayPhotoIds = ids;
-          selBtn.textContent = "Select all";
-          selBtn.onclick = () => {
-            const allSelected = ids.length > 0 && ids.every((id) => state.selectedIds.has(id));
-            for (const id of ids) {
-              if (allSelected) state.selectedIds.delete(id);
-              else state.selectedIds.add(id);
-            }
-            updateSelectionUI();
-          };
+            const selBtn = document.createElement("button");
+            selBtn.type = "button";
+            selBtn.className = "day-select-btn";
+            selBtn._dayPhotoIds = ids;
+            selBtn.textContent = "Select all";
+            selBtn.onclick = () => {
+              const allSelected = ids.length > 0 && ids.every((id) => state.selectedIds.has(id));
+              for (const id of ids) {
+                if (allSelected) state.selectedIds.delete(id);
+                else state.selectedIds.add(id);
+              }
+              updateSelectionUI();
+            };
 
-          const cnt = document.createElement("span");
-          cnt.className = "day-count";
-          cnt.textContent = `${ids.length} ${ids.length === 1 ? "photo" : "photos"}`;
+            const cnt = document.createElement("span");
+            cnt.className = "day-count";
+            cnt.textContent = `${ids.length} ${ids.length === 1 ? "photo" : "photos"}`;
 
-          meta.appendChild(selBtn);
-          meta.appendChild(cnt);
-          hdr.appendChild(title);
-          hdr.appendChild(meta);
-          frag.appendChild(hdr);
+            meta.appendChild(selBtn);
+            meta.appendChild(cnt);
+            hdr.appendChild(title);
+            hdr.appendChild(meta);
+            frag.appendChild(hdr);
+          }
         }
+        frag.appendChild(createPhotoCard(p, idx, isSearching));
+        rendered++;
       }
+      grid.appendChild(frag);
 
-      const card = document.createElement("div");
-      const isSel = state.selectedIds.has(p.id);
-      card.className = `photo-card${isSel ? " selected" : ""}`;
-      card.dataset.photoId = String(p.id);
-      card.draggable = true;
-      const cap = (p.caption || "").trim();
-      card.title = `${p.filename}\n${p.taken_at}${cap ? `\n${cap}` : ""}${p.tags?.length ? `\nTags: ${p.tags.join(", ")}` : ""}`;
-
-      const img = document.createElement("img");
-      img.loading = "lazy";
-      img.decoding = "async";
-      img.crossOrigin = "anonymous";
-      img.src = photoUrl("thumb", p.id);
-      img.alt = p.filename;
-      const wbFilter = ensureWbFilter(p.id, p.wb_r ?? 1, p.wb_g ?? 1, p.wb_b ?? 1);
-      if (wbFilter) img.style.filter = wbFilter;
-
-      const chk = document.createElement("button");
-      chk.className = "card-check";
-      chk.title = "Select (Click / Shift+Click)";
-      chk.textContent = isSel ? "✓" : "";
-      chk.onclick = (e) => {
-        e.stopPropagation();
-        toggleSelectionAt(idx, { range: e.shiftKey });
-      };
-
-      const star = document.createElement("button");
-      star.className = `card-fav ${p.is_favorite ? "is-fav" : ""}`;
-      star.title = "Favorite (F)";
-      star.textContent = p.is_favorite ? "★" : "☆";
-      star.onclick = (e) => {
-        e.stopPropagation();
-        toggleFavoriteOnPhoto(p, star);
-      };
-
-      card.appendChild(img);
-      if (isSearching && cap) {
-        const capEl = document.createElement("div");
-        capEl.className = "card-caption";
-        capEl.textContent = cap;
-        card.appendChild(capEl);
+      if (cursor < photos.length) {
+        requestAnimationFrame(() => appendBatch(NEXT_CHUNK));
+      } else {
+        updateSelectionUI();
       }
-      card.appendChild(chk);
-      card.appendChild(star);
+    }
 
-      card.onclick = (e) => {
-        if (e.ctrlKey || e.metaKey || e.shiftKey || state.selectedIds.size > 0) {
-          toggleSelectionAt(idx, { range: e.shiftKey });
-        } else {
-          openLightbox(idx, false);
-        }
-      };
-
-      card.ondblclick = () => openLightbox(idx, false);
-
-      card.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        if (!state.selectedIds.has(p.id)) {
-          state.selectedIds.clear();
-          state.selectedIds.add(p.id);
-          state.lastSelectedIdx = idx;
-          updateSelectionUI();
-        }
-        openCtxMenu(e.clientX, e.clientY, p, idx);
-      });
-
-      card.addEventListener("dragstart", (e) => {
-        const ids = state.selectedIds.has(p.id) ? Array.from(state.selectedIds) : [p.id];
-        e.dataTransfer?.setData("application/x-fotokiste-ids", JSON.stringify(ids));
-        if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
-      });
-
-      frag.appendChild(card);
-    });
-    grid.appendChild(frag);
+    appendBatch(FIRST_CHUNK);
     updateSelectionUI();
   }
 
+  let loadReqSeq = 0;
   async function loadPhotos() {
-    const queryFilter = {
-      ...state.filter,
-      favorites_only: Boolean(state.filter.favorites_only || state.stickyFav),
-    };
-    const photos = await invoke("get_photos", { filter: queryFilter });
-    state.photos = photos;
-    const validIds = new Set(photos.map((p) => p.id));
-    for (const id of Array.from(state.selectedIds)) {
-      if (!validIds.has(id)) state.selectedIds.delete(id);
+    const reqId = ++loadReqSeq;
+    const sub = getSubcollectionsForView();
+    el("view-mode-seg").classList.toggle("hidden", !sub?.showToggle);
+
+    if (sub && (sub.kind === "albums" || state.folderViewMode === "folders")) {
+      const colCount = renderCollectionGrid(sub);
+      const countLabel =
+        sub.kind === "albums"
+          ? `${colCount} ${colCount === 1 ? "album" : "albums"}`
+          : sub.kind === "months"
+            ? `${colCount} ${colCount === 1 ? "month" : "months"}`
+            : `${colCount} ${colCount === 1 ? "folder" : "folders"}`;
+      el("view-count").textContent = countLabel;
+
+      if (sub.kind === "folders" && sub.parentFolder) {
+        setGridLoading(true);
+        try {
+          const allInSubtree = await invoke("get_photos", { filter: { ...state.filter, favorites_only: false } });
+          if (reqId !== loadReqSeq) return;
+          state.photos = allInSubtree.filter((p) => p.folder_rel === sub.parentFolder);
+          renderGrid({ collectionMode: true, collectionCount: colCount });
+        } finally {
+          if (reqId === loadReqSeq) setGridLoading(false);
+        }
+      } else {
+        state.photos = [];
+        renderGrid({ collectionMode: true, collectionCount: colCount });
+      }
+      return;
     }
-    renderGrid();
+
+    el("collection-grid").classList.add("hidden");
+    el("collection-grid").innerHTML = "";
+    setGridLoading(true);
+    try {
+      const queryFilter = {
+        ...state.filter,
+        favorites_only: Boolean(state.filter.favorites_only || state.stickyFav),
+      };
+      const photos = await invoke("get_photos", { filter: queryFilter });
+      if (reqId !== loadReqSeq) return;
+      state.photos = photos;
+      const validIds = new Set(photos.map((p) => p.id));
+      for (const id of Array.from(state.selectedIds)) {
+        if (!validIds.has(id)) state.selectedIds.delete(id);
+      }
+      renderGrid();
+    } finally {
+      if (reqId === loadReqSeq) setGridLoading(false);
+    }
   }
 
   // Lightbox & Slideshow
@@ -1092,12 +1353,29 @@
     }
   }
 
+  let lbSpinTimer = null;
   function renderLightboxPhoto() {
     const p = state.photos[state.lightboxIndex];
     if (!p) return;
 
     const lbImg = el("lb-img");
+    const lbSpin = el("lb-spinner");
+    clearTimeout(lbSpinTimer);
+    lbSpin.classList.add("hidden");
+    lbSpinTimer = setTimeout(() => lbSpin.classList.remove("hidden"), 100);
+    lbImg.onload = () => {
+      clearTimeout(lbSpinTimer);
+      lbSpin.classList.add("hidden");
+    };
+    lbImg.onerror = () => {
+      clearTimeout(lbSpinTimer);
+      lbSpin.classList.add("hidden");
+    };
     lbImg.src = photoUrl("full", p.id);
+    if (lbImg.complete) {
+      clearTimeout(lbSpinTimer);
+      lbSpin.classList.add("hidden");
+    }
     const r = p.wb_r ?? 1;
     const g = p.wb_g ?? 1;
     const b = p.wb_b ?? 1;
@@ -1703,6 +1981,8 @@
       if (state.filter.album_id === savedId) {
         el("view-title").textContent = `Album: ${updated.name}`;
         syncAlbumMetaBar();
+      } else if (state.activeKey === "albums-overview") {
+        await loadPhotos();
       }
     } catch (err) {
       el("alb-edit-err").textContent = String(err?.message || err);

@@ -70,7 +70,7 @@
 
         <div class="nav-section" data-section="albums">
           <div class="nav-heading nav-heading-row nav-section-toggle" data-toggle="albums">
-            <span><span class="sec-arrow">▾</span> Albums</span>
+            <span><span class="sec-arrow" data-arrow-for="albums">▾</span> <span id="nav-albums-head" class="nav-head-link" title="Show all albums">Albums</span></span>
             <button id="btn-new-album" class="nav-add-btn" title="Create new album">+</button>
           </div>
           <div id="album-new-row" class="album-new-row hidden">
@@ -81,21 +81,21 @@
 
         <div class="nav-section" data-section="years">
           <div class="nav-heading nav-section-toggle" data-toggle="years">
-            <span><span class="sec-arrow">▾</span> Timeline</span>
+            <span><span class="sec-arrow" data-arrow-for="years">▾</span> Timeline</span>
           </div>
           <div id="years-tree" class="nav-list"></div>
         </div>
 
         <div id="tags-section" class="nav-section hidden" data-section="tags">
           <div class="nav-heading nav-section-toggle" data-toggle="tags">
-            <span><span class="sec-arrow">▾</span> Tags</span>
+            <span><span class="sec-arrow" data-arrow-for="tags">▾</span> Tags</span>
           </div>
           <div id="tags-tree" class="nav-list"></div>
         </div>
 
         <div class="nav-section" data-section="folders">
           <div class="nav-heading nav-section-toggle" data-toggle="folders">
-            <span><span class="sec-arrow">▾</span> Folders</span>
+            <span><span class="sec-arrow" data-arrow-for="folders">▾</span> <span id="nav-folders-head" class="nav-head-link" title="Show folders overview">Folders</span></span>
           </div>
           <div id="folders-tree" class="nav-list"></div>
         </div>
@@ -103,8 +103,17 @@
 
       <main class="main-area">
         <div class="view-header">
-          <h1 id="view-title" class="view-title">All Photos</h1>
-          <span id="view-count" class="view-count">0 photos</span>
+          <div class="view-title-wrap">
+            <h1 id="view-title" class="view-title">All Photos</h1>
+            <span id="view-spinner" class="spinner hidden" aria-hidden="true"></span>
+          </div>
+          <div class="view-header-right">
+            <div id="view-mode-seg" class="seg-group hidden">
+              <button id="mode-photos" class="seg-btn active" type="button" title="Show all photos in one gallery">Photos</button>
+              <button id="mode-folders" class="seg-btn" type="button" title="Show subfolders / months as cover cards">Folders</button>
+            </div>
+            <span id="view-count" class="view-count">0 photos</span>
+          </div>
         </div>
 
         <div id="album-meta-bar" class="album-meta-bar hidden">
@@ -121,6 +130,7 @@
           <button id="btn-empty-pick" class="btn btn-primary">Select Photo Folder</button>
         </div>
 
+        <div id="collection-grid" class="collection-grid hidden"></div>
         <div id="photo-grid" class="photo-grid"></div>
       </main>
     </div>
@@ -247,6 +257,7 @@
         <button id="lb-close" class="lb-icon lb-close" title="Close (Esc)">✕</button>
         <button id="lb-prev" class="lb-icon lb-nav lb-prev" title="Previous (←)">‹</button>
         <div class="lb-stage">
+          <div id="lb-spinner" class="lb-spinner hidden" aria-hidden="true"></div>
           <img id="lb-img" alt="" crossorigin="anonymous" />
         </div>
         <button id="lb-next" class="lb-icon lb-nav lb-next" title="Next (→)">›</button>

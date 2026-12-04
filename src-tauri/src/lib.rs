@@ -288,15 +288,25 @@ fn import_from_folder(app: AppHandle, state: State<AppState>) -> Result<(), Stri
 }
 
 #[tauri::command]
-fn get_sidebar_tree(state: State<AppState>) -> Result<SidebarTree, String> {
-    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
-    db::get_sidebar_tree(&conn).map_err(|e| e.to_string())
+async fn get_sidebar_tree(state: State<'_, AppState>) -> Result<SidebarTree, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open_db(&db_path).map_err(|e| e.to_string())?;
+        db::get_sidebar_tree(&conn).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_photos(state: State<AppState>, filter: PhotoFilter) -> Result<Vec<PhotoItem>, String> {
-    let conn = db::init_db(&state.db_path).map_err(|e| e.to_string())?;
-    db::get_photos(&conn, &filter).map_err(|e| e.to_string())
+async fn get_photos(state: State<'_, AppState>, filter: PhotoFilter) -> Result<Vec<PhotoItem>, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open_db(&db_path).map_err(|e| e.to_string())?;
+        db::get_photos(&conn, &filter).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

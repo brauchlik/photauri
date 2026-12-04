@@ -16,6 +16,7 @@ pub struct RootFolder {
 pub struct MonthCount {
     pub month: i32,
     pub count: i64,
+    pub cover_photo_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -29,6 +30,7 @@ pub struct YearCount {
 pub struct FolderCount {
     pub folder_rel: String,
     pub count: i64,
+    pub cover_photo_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -115,6 +117,15 @@ fn ensure_table_columns(conn: &Connection, table: &str, migrations: &[(&str, &st
         }
     }
     Ok(())
+}
+
+pub fn open_db(db_path: &Path) -> Result<Connection> {
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(conn)
 }
 
 pub fn init_db(db_path: &Path) -> Result<Connection> {
@@ -409,30 +420,49 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
     )?;
     let roots = get_roots(conn)?;
 
-    let mut ym_stmt = conn.prepare(
-        "SELECT year, month, COUNT(*) FROM photos WHERE is_hidden = 0 GROUP BY year, month ORDER BY year DESC, month DESC",
+    // Single newest-first scan collects totals, year/month covers, and folder covers together
+    let mut scan_stmt = conn.prepare(
+        "SELECT id, year, month, folder_rel FROM photos WHERE is_hidden = 0 ORDER BY taken_at DESC, filename ASC",
     )?;
-    let ym_rows = ym_stmt.query_map([], |r| {
+    let scan_rows = scan_stmt.query_map([], |r| {
         Ok((
-            r.get::<_, i32>(0)?,
+            r.get::<_, i64>(0)?,
             r.get::<_, i32>(1)?,
-            r.get::<_, i64>(2)?,
+            r.get::<_, i32>(2)?,
+            r.get::<_, String>(3)?,
         ))
     })?;
 
-    let mut year_map: BTreeMap<i32, Vec<MonthCount>> = BTreeMap::new();
-    for row in ym_rows {
-        let (y, m, c) = row?;
-        year_map
-            .entry(y)
-            .or_default()
-            .push(MonthCount { month: m, count: c });
+    let mut ym_map: BTreeMap<i32, BTreeMap<i32, (i64, Option<i64>)>> = BTreeMap::new();
+    let mut folder_map: BTreeMap<String, (i64, Option<i64>)> = BTreeMap::new();
+
+    for row in scan_rows {
+        let (id, y, m, f_rel) = row?;
+        let ym_entry = ym_map.entry(y).or_default().entry(m).or_insert((0, None));
+        ym_entry.0 += 1;
+        if ym_entry.1.is_none() {
+            ym_entry.1 = Some(id);
+        }
+        let f_entry = folder_map.entry(f_rel).or_insert((0, None));
+        f_entry.0 += 1;
+        if f_entry.1.is_none() {
+            f_entry.1 = Some(id);
+        }
     }
 
-    let years: Vec<YearCount> = year_map
+    let years: Vec<YearCount> = ym_map
         .into_iter()
         .rev()
-        .map(|(year, months)| {
+        .map(|(year, months_map)| {
+            let months: Vec<MonthCount> = months_map
+                .into_iter()
+                .rev()
+                .map(|(month, (count, cover_photo_id))| MonthCount {
+                    month,
+                    count,
+                    cover_photo_id,
+                })
+                .collect();
             let count = months.iter().map(|m| m.count).sum();
             YearCount {
                 year,
@@ -442,17 +472,15 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
         })
         .collect();
 
-    let mut f_stmt = conn.prepare(
-        "SELECT folder_rel, COUNT(*) FROM photos WHERE is_hidden = 0 GROUP BY folder_rel ORDER BY folder_rel DESC",
-    )?;
-    let folders: Vec<FolderCount> = f_stmt
-        .query_map([], |r| {
-            Ok(FolderCount {
-                folder_rel: r.get(0)?,
-                count: r.get(1)?,
-            })
-        })?
-        .collect::<Result<Vec<_>>>()?;
+    let folders: Vec<FolderCount> = folder_map
+        .into_iter()
+        .rev()
+        .map(|(folder_rel, (count, cover_photo_id))| FolderCount {
+            folder_rel,
+            count,
+            cover_photo_id,
+        })
+        .collect();
 
     let mut t_stmt = conn.prepare(
         "SELECT t.name, COUNT(p.id) AS cnt
