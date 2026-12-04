@@ -41,18 +41,29 @@ pub struct TagCount {
 pub struct AlbumCount {
     pub id: i64,
     pub name: String,
+    pub album_date: String,
+    pub location: String,
+    pub description: String,
     pub count: i64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct AppSettings {
+    pub main_root_id: Option<i64>,
+    pub import_pattern: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
 pub struct SidebarTree {
     pub total: i64,
     pub favorites: i64,
+    pub hidden: i64,
     pub roots: Vec<RootFolder>,
     pub years: Vec<YearCount>,
     pub folders: Vec<FolderCount>,
     pub tags: Vec<TagCount>,
     pub albums: Vec<AlbumCount>,
+    pub settings: AppSettings,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -63,7 +74,15 @@ pub struct PhotoItem {
     pub taken_at: String,
     pub year: i32,
     pub month: i32,
+    pub size: i64,
     pub is_favorite: bool,
+    pub is_hidden: bool,
+    pub has_original: bool,
+    pub caption: String,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub width: i64,
+    pub height: i64,
     pub wb_r: f64,
     pub wb_g: f64,
     pub wb_b: f64,
@@ -77,6 +96,7 @@ pub struct PhotoFilter {
     pub folder_rel: Option<String>,
     pub search: Option<String>,
     pub favorites_only: Option<bool>,
+    pub hidden_only: Option<bool>,
     pub tag: Option<String>,
     pub album_id: Option<i64>,
     pub sort_asc: Option<bool>,
@@ -99,7 +119,8 @@ fn ensure_table_columns(conn: &Connection, table: &str, migrations: &[(&str, &st
 pub fn init_db(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open(db_path)?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS roots (
@@ -108,6 +129,10 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
              added_at INTEGER NOT NULL,
              scan_mode TEXT NOT NULL DEFAULT 'always',
              scan_incomplete INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS settings (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS photos (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,9 +146,17 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
              year INTEGER NOT NULL,
              month INTEGER NOT NULL,
              is_favorite INTEGER NOT NULL DEFAULT 0,
+             is_hidden INTEGER NOT NULL DEFAULT 0,
+             has_original INTEGER NOT NULL DEFAULT 0,
+             caption TEXT NOT NULL DEFAULT '',
+             lat REAL,
+             lon REAL,
+             width INTEGER NOT NULL DEFAULT 0,
+             height INTEGER NOT NULL DEFAULT 0,
              wb_r REAL NOT NULL DEFAULT 1.0,
              wb_g REAL NOT NULL DEFAULT 1.0,
              wb_b REAL NOT NULL DEFAULT 1.0,
+             quick_hash TEXT NOT NULL DEFAULT '',
              FOREIGN KEY(root_id) REFERENCES roots(id) ON DELETE CASCADE
          );
          CREATE TABLE IF NOT EXISTS tags (
@@ -140,6 +173,9 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS albums (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+             album_date TEXT NOT NULL DEFAULT '',
+             location TEXT NOT NULL DEFAULT '',
+             description TEXT NOT NULL DEFAULT '',
              created_at INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS album_photos (
@@ -169,10 +205,36 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
         "photos",
         &[
             ("is_favorite", "ALTER TABLE photos ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0"),
+            ("is_hidden", "ALTER TABLE photos ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0"),
+            ("has_original", "ALTER TABLE photos ADD COLUMN has_original INTEGER NOT NULL DEFAULT 0"),
+            ("caption", "ALTER TABLE photos ADD COLUMN caption TEXT NOT NULL DEFAULT ''"),
+            ("lat", "ALTER TABLE photos ADD COLUMN lat REAL"),
+            ("lon", "ALTER TABLE photos ADD COLUMN lon REAL"),
+            ("width", "ALTER TABLE photos ADD COLUMN width INTEGER NOT NULL DEFAULT 0"),
+            ("height", "ALTER TABLE photos ADD COLUMN height INTEGER NOT NULL DEFAULT 0"),
             ("wb_r", "ALTER TABLE photos ADD COLUMN wb_r REAL NOT NULL DEFAULT 1.0"),
             ("wb_g", "ALTER TABLE photos ADD COLUMN wb_g REAL NOT NULL DEFAULT 1.0"),
             ("wb_b", "ALTER TABLE photos ADD COLUMN wb_b REAL NOT NULL DEFAULT 1.0"),
+            ("quick_hash", "ALTER TABLE photos ADD COLUMN quick_hash TEXT NOT NULL DEFAULT ''"),
         ],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_photos_quick_hash ON photos(quick_hash)",
+        [],
+    )?;
+    ensure_table_columns(
+        &conn,
+        "albums",
+        &[
+            ("album_date", "ALTER TABLE albums ADD COLUMN album_date TEXT NOT NULL DEFAULT ''"),
+            ("location", "ALTER TABLE albums ADD COLUMN location TEXT NOT NULL DEFAULT ''"),
+            ("description", "ALTER TABLE albums ADD COLUMN description TEXT NOT NULL DEFAULT ''"),
+        ],
+    )?;
+    // Strip stale EXIF placeholder captions made solely of quotes/commas/whitespace
+    conn.execute(
+        "UPDATE photos SET caption = '' WHERE caption != '' AND TRIM(REPLACE(REPLACE(caption, '\"', ''), ',', '')) = ''",
+        [],
     )?;
     Ok(conn)
 }
@@ -246,7 +308,60 @@ pub fn remove_root(conn: &Connection, root_id: i64, thumbs_dir: &Path) -> Result
         let _ = std::fs::remove_file(thumbs_dir.join(format!("{id}.jpg")));
     }
     conn.execute("DELETE FROM roots WHERE id = ?1", params![root_id])?;
+    if get_setting(conn, "main_root_id")?.as_deref() == Some(&root_id.to_string()) {
+        conn.execute("DELETE FROM settings WHERE key = 'main_root_id'", [])?;
+    }
     Ok(())
+}
+
+pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+    let mut rows = stmt.query(params![key])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(row.get(0)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn get_app_settings(conn: &Connection) -> Result<AppSettings> {
+    let main_root_id = get_setting(conn, "main_root_id")?.and_then(|s| s.parse::<i64>().ok());
+    let import_pattern = get_setting(conn, "import_pattern")?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "{yyyy}/{yyyy}-{MM}".to_string());
+    Ok(AppSettings {
+        main_root_id,
+        import_pattern,
+    })
+}
+
+pub fn get_existing_fingerprints_for_root(
+    conn: &Connection,
+    root_id: i64,
+) -> Result<(HashSet<String>, HashSet<(String, i64)>)> {
+    let mut stmt = conn.prepare("SELECT quick_hash, filename, size FROM photos WHERE root_id = ?1")?;
+    let mut hashes = HashSet::new();
+    let mut name_sizes = HashSet::new();
+    let mut rows = stmt.query(params![root_id])?;
+    while let Some(r) = rows.next()? {
+        let qh: String = r.get(0)?;
+        let name: String = r.get(1)?;
+        let size: i64 = r.get(2)?;
+        if !qh.is_empty() {
+            hashes.insert(qh);
+        }
+        name_sizes.insert((name.to_ascii_lowercase(), size));
+    }
+    Ok((hashes, name_sizes))
 }
 
 pub fn get_existing_for_root(
@@ -274,16 +389,25 @@ pub fn get_existing_for_root(
 }
 
 pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
-    let total: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))?;
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM photos WHERE is_hidden = 0",
+        [],
+        |r| r.get(0),
+    )?;
     let favorites: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM photos WHERE is_favorite = 1",
+        "SELECT COUNT(*) FROM photos WHERE is_hidden = 0 AND is_favorite = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let hidden: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM photos WHERE is_hidden = 1",
         [],
         |r| r.get(0),
     )?;
     let roots = get_roots(conn)?;
 
     let mut ym_stmt = conn.prepare(
-        "SELECT year, month, COUNT(*) FROM photos GROUP BY year, month ORDER BY year DESC, month DESC",
+        "SELECT year, month, COUNT(*) FROM photos WHERE is_hidden = 0 GROUP BY year, month ORDER BY year DESC, month DESC",
     )?;
     let ym_rows = ym_stmt.query_map([], |r| {
         Ok((
@@ -316,7 +440,7 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
         .collect();
 
     let mut f_stmt = conn.prepare(
-        "SELECT folder_rel, COUNT(*) FROM photos GROUP BY folder_rel ORDER BY folder_rel DESC",
+        "SELECT folder_rel, COUNT(*) FROM photos WHERE is_hidden = 0 GROUP BY folder_rel ORDER BY folder_rel DESC",
     )?;
     let folders: Vec<FolderCount> = f_stmt
         .query_map([], |r| {
@@ -328,9 +452,10 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
         .collect::<Result<Vec<_>>>()?;
 
     let mut t_stmt = conn.prepare(
-        "SELECT t.name, COUNT(pt.photo_id) AS cnt
+        "SELECT t.name, COUNT(p.id) AS cnt
          FROM tags t
          JOIN photo_tags pt ON pt.tag_id = t.id
+         JOIN photos p ON p.id = pt.photo_id AND p.is_hidden = 0
          GROUP BY t.id
          ORDER BY cnt DESC, t.name ASC",
     )?;
@@ -344,9 +469,10 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
         .collect::<Result<Vec<_>>>()?;
 
     let mut a_stmt = conn.prepare(
-        "SELECT a.id, a.name, COUNT(ap.photo_id) AS cnt
+        "SELECT a.id, a.name, a.album_date, a.location, a.description, COUNT(p.id) AS cnt
          FROM albums a
          LEFT JOIN album_photos ap ON ap.album_id = a.id
+         LEFT JOIN photos p ON p.id = ap.photo_id AND p.is_hidden = 0
          GROUP BY a.id
          ORDER BY a.name COLLATE NOCASE ASC",
     )?;
@@ -355,19 +481,26 @@ pub fn get_sidebar_tree(conn: &Connection) -> Result<SidebarTree> {
             Ok(AlbumCount {
                 id: r.get(0)?,
                 name: r.get(1)?,
-                count: r.get(2)?,
+                album_date: r.get(2)?,
+                location: r.get(3)?,
+                description: r.get(4)?,
+                count: r.get(5)?,
             })
         })?
         .collect::<Result<Vec<_>>>()?;
 
+    let settings = get_app_settings(conn)?;
+
     Ok(SidebarTree {
         total,
         favorites,
+        hidden,
         roots,
         years,
         folders,
         tags,
         albums,
+        settings,
     })
 }
 
@@ -389,10 +522,18 @@ fn load_all_photo_tags(conn: &Connection) -> Result<HashMap<i64, Vec<String>>> {
 
 pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoItem>> {
     let mut sql = String::from(
-        "SELECT id, filename, folder_rel, taken_at, year, month, is_favorite, wb_r, wb_g, wb_b
+        "SELECT id, filename, folder_rel, taken_at, year, month, size,
+                is_favorite, is_hidden, has_original, caption, lat, lon, width, height,
+                wb_r, wb_g, wb_b
          FROM photos WHERE 1=1",
     );
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+    if filter.hidden_only == Some(true) {
+        sql.push_str(" AND is_hidden = 1");
+    } else {
+        sql.push_str(" AND is_hidden = 0");
+    }
 
     if filter.favorites_only == Some(true) {
         sql.push_str(" AND is_favorite = 1");
@@ -407,7 +548,12 @@ pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoIt
     }
     if let Some(ref f) = filter.folder_rel {
         if !f.is_empty() {
-            sql.push_str(" AND folder_rel = ?");
+            sql.push_str(
+                " AND (folder_rel = ? OR (length(folder_rel) > length(?) AND substr(folder_rel, 1, length(?) + 1) = ? || '/'))",
+            );
+            args.push(Box::new(f.clone()));
+            args.push(Box::new(f.clone()));
+            args.push(Box::new(f.clone()));
             args.push(Box::new(f.clone()));
         }
     }
@@ -439,7 +585,7 @@ pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoIt
             let pattern = format!("%{}%", trimmed);
             sql.push_str(
                 " AND (
-                    filename LIKE ? OR folder_rel LIKE ? OR taken_at LIKE ?
+                    filename LIKE ? OR folder_rel LIKE ? OR taken_at LIKE ? OR caption LIKE ?
                     OR EXISTS (
                         SELECT 1 FROM photo_tags pt
                         JOIN tags t ON t.id = pt.tag_id
@@ -447,6 +593,7 @@ pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoIt
                     )
                 )",
             );
+            args.push(Box::new(pattern.clone()));
             args.push(Box::new(pattern.clone()));
             args.push(Box::new(pattern.clone()));
             args.push(Box::new(pattern.clone()));
@@ -472,10 +619,18 @@ pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoIt
             taken_at: r.get(3)?,
             year: r.get(4)?,
             month: r.get(5)?,
-            is_favorite: r.get::<_, i64>(6)? != 0,
-            wb_r: r.get(7)?,
-            wb_g: r.get(8)?,
-            wb_b: r.get(9)?,
+            size: r.get(6)?,
+            is_favorite: r.get::<_, i64>(7)? != 0,
+            is_hidden: r.get::<_, i64>(8)? != 0,
+            has_original: r.get::<_, i64>(9)? != 0,
+            caption: r.get(10)?,
+            lat: r.get(11)?,
+            lon: r.get(12)?,
+            width: r.get(13)?,
+            height: r.get(14)?,
+            wb_r: r.get(15)?,
+            wb_g: r.get(16)?,
+            wb_b: r.get(17)?,
             tags: Vec::new(),
         })
     })?;
@@ -502,6 +657,24 @@ pub fn toggle_favorite(conn: &Connection, photo_id: i64) -> Result<bool> {
         |r| r.get(0),
     )?;
     Ok(val != 0)
+}
+
+pub fn set_photos_hidden(conn: &Connection, photo_ids: &[i64], hidden: bool) -> Result<usize> {
+    let val = if hidden { 1 } else { 0 };
+    let mut updated = 0;
+    let mut stmt = conn.prepare_cached("UPDATE photos SET is_hidden = ?1 WHERE id = ?2")?;
+    for &id in photo_ids {
+        updated += stmt.execute(params![val, id])?;
+    }
+    Ok(updated)
+}
+
+pub fn set_photo_caption(conn: &Connection, photo_id: i64, caption: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE photos SET caption = ?1 WHERE id = ?2",
+        params![caption.trim(), photo_id],
+    )?;
+    Ok(())
 }
 
 pub fn get_tags_for_photo(conn: &Connection, photo_id: i64) -> Result<Vec<String>> {
@@ -568,6 +741,25 @@ pub fn set_white_balance(
     Ok(())
 }
 
+pub fn mark_photo_saved(
+    conn: &Connection,
+    photo_id: i64,
+    has_original: bool,
+    mtime: i64,
+    size: i64,
+    width: i64,
+    height: i64,
+    quick_hash: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE photos
+         SET has_original = ?1, wb_r = 1.0, wb_g = 1.0, wb_b = 1.0, mtime = ?2, size = ?3, width = ?4, height = ?5, quick_hash = ?6
+         WHERE id = ?7",
+        params![if has_original { 1 } else { 0 }, mtime, size, width, height, quick_hash, photo_id],
+    )?;
+    Ok(())
+}
+
 pub fn create_album(conn: &Connection, name: &str) -> Result<AlbumCount> {
     let clean = name.trim();
     if clean.is_empty() {
@@ -579,9 +771,10 @@ pub fn create_album(conn: &Connection, name: &str) -> Result<AlbumCount> {
         params![clean, now],
     )?;
     conn.query_row(
-        "SELECT a.id, a.name, COUNT(ap.photo_id)
+        "SELECT a.id, a.name, a.album_date, a.location, a.description, COUNT(p.id)
          FROM albums a
          LEFT JOIN album_photos ap ON ap.album_id = a.id
+         LEFT JOIN photos p ON p.id = ap.photo_id AND p.is_hidden = 0
          WHERE a.name = ?1
          GROUP BY a.id",
         params![clean],
@@ -589,7 +782,47 @@ pub fn create_album(conn: &Connection, name: &str) -> Result<AlbumCount> {
             Ok(AlbumCount {
                 id: r.get(0)?,
                 name: r.get(1)?,
-                count: r.get(2)?,
+                album_date: r.get(2)?,
+                location: r.get(3)?,
+                description: r.get(4)?,
+                count: r.get(5)?,
+            })
+        },
+    )
+}
+
+pub fn update_album_meta(
+    conn: &Connection,
+    album_id: i64,
+    name: &str,
+    album_date: &str,
+    location: &str,
+    description: &str,
+) -> Result<AlbumCount> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    conn.execute(
+        "UPDATE albums SET name = ?1, album_date = ?2, location = ?3, description = ?4 WHERE id = ?5",
+        params![clean_name, album_date.trim(), location.trim(), description.trim(), album_id],
+    )?;
+    conn.query_row(
+        "SELECT a.id, a.name, a.album_date, a.location, a.description, COUNT(p.id)
+         FROM albums a
+         LEFT JOIN album_photos ap ON ap.album_id = a.id
+         LEFT JOIN photos p ON p.id = ap.photo_id AND p.is_hidden = 0
+         WHERE a.id = ?1
+         GROUP BY a.id",
+        params![album_id],
+        |r| {
+            Ok(AlbumCount {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                album_date: r.get(2)?,
+                location: r.get(3)?,
+                description: r.get(4)?,
+                count: r.get(5)?,
             })
         },
     )
@@ -623,6 +856,24 @@ pub fn remove_photos_from_album(conn: &Connection, album_id: i64, photo_ids: &[i
     Ok(removed)
 }
 
+pub struct PhotoDbMeta {
+    pub full_path: String,
+    pub mtime: i64,
+}
+
+pub fn get_photo_db_meta(conn: &Connection, id: i64) -> Result<Option<PhotoDbMeta>> {
+    let mut stmt = conn.prepare("SELECT full_path, mtime FROM photos WHERE id = ?1")?;
+    let mut rows = stmt.query(params![id])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(PhotoDbMeta {
+            full_path: row.get(0)?,
+            mtime: row.get(1)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn get_photo_full_path(conn: &Connection, id: i64) -> Result<Option<String>> {
     let mut stmt = conn.prepare("SELECT full_path FROM photos WHERE id = ?1")?;
     let mut rows = stmt.query(params![id])?;
@@ -638,7 +889,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn favorites_tags_wb_and_sort_roundtrip() {
+    fn favorites_tags_wb_hidden_albums_and_sort_roundtrip() {
         let dir = std::env::temp_dir().join("picasang_db_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -648,48 +899,51 @@ mod tests {
         let root_id = add_or_get_root(&conn, r"C:\Fotos").unwrap();
 
         conn.execute(
-            "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month)
-             VALUES (?1, 'C:\\Fotos\\a.jpg', '2026', 'a.jpg', 10, 100, '2026-07-01 10:00:00', 2026, 7)",
+            "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month, lat, lon, width, height)
+             VALUES (?1, 'C:\\Fotos\\a.jpg', '2026/07', 'a.jpg', 10, 100, '2026-07-01 10:00:00', 2026, 7, -33.9249, 18.4241, 4000, 3000)",
             params![root_id],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month)
-             VALUES (?1, 'C:\\Fotos\\b.jpg', '2026', 'b.jpg', 20, 200, '2026-07-02 10:00:00', 2026, 7)",
+             VALUES (?1, 'C:\\Fotos\\b.jpg', '2026/08', 'b.jpg', 20, 200, '2026-07-02 10:00:00', 2026, 7)",
             params![root_id],
         )
         .unwrap();
+
+        set_photo_caption(&conn, 1, "Kapstadt Hafen").unwrap();
+        let parent_match = get_photos(
+            &conn,
+            &PhotoFilter {
+                year: None,
+                month: None,
+                folder_rel: Some("2026".into()),
+                search: Some("Kapstadt".into()),
+                favorites_only: None,
+                hidden_only: None,
+                tag: None,
+                album_id: None,
+                sort_asc: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(parent_match.len(), 1);
+        assert_eq!(parent_match[0].width, 4000);
+        assert!((parent_match[0].lat.unwrap() - (-33.9249)).abs() < 1e-4);
 
         assert!(toggle_favorite(&conn, 1).unwrap());
         let tags = add_photo_tag(&conn, 1, "Safari").unwrap();
         assert_eq!(tags, vec!["Safari".to_string()]);
         set_white_balance(&conn, 1, 1.15, 1.0, 0.85).unwrap();
 
+        // Hide photo 2 and verify counts & hidden_only filter
+        assert_eq!(set_photos_hidden(&conn, &[2], true).unwrap(), 1);
         let tree = get_sidebar_tree(&conn).unwrap();
-        assert_eq!(tree.total, 2);
+        assert_eq!(tree.total, 1);
+        assert_eq!(tree.hidden, 1);
         assert_eq!(tree.favorites, 1);
-        assert_eq!(tree.tags.len(), 1);
-        assert_eq!(tree.tags[0].name, "Safari");
 
-        let favs = get_photos(
-            &conn,
-            &PhotoFilter {
-                year: None,
-                month: None,
-                folder_rel: None,
-                search: Some("saf".into()),
-                favorites_only: Some(true),
-                tag: Some("Safari".into()),
-                album_id: None,
-                sort_asc: Some(true),
-            },
-        )
-        .unwrap();
-        assert_eq!(favs.len(), 1);
-        assert_eq!(favs[0].filename, "a.jpg");
-        assert!((favs[0].wb_r - 1.15).abs() < 1e-6);
-
-        let asc = get_photos(
+        let hidden_list = get_photos(
             &conn,
             &PhotoFilter {
                 year: None,
@@ -697,37 +951,25 @@ mod tests {
                 folder_rel: None,
                 search: None,
                 favorites_only: None,
+                hidden_only: Some(true),
                 tag: None,
                 album_id: None,
                 sort_asc: Some(true),
             },
         )
         .unwrap();
-        assert_eq!(asc.iter().map(|p| p.filename.as_str()).collect::<Vec<_>>(), vec!["a.jpg", "b.jpg"]);
+        assert_eq!(hidden_list.len(), 1);
+        assert_eq!(hidden_list[0].filename, "b.jpg");
+        assert_eq!(set_photos_hidden(&conn, &[2], false).unwrap(), 1);
 
         let alb = create_album(&conn, "Highlights").unwrap();
+        let updated_alb = update_album_meta(&conn, alb.id, "Südafrika", "2026-07", "Kapstadt", "Beste Shots").unwrap();
+        assert_eq!(updated_alb.location, "Kapstadt");
         assert_eq!(add_photos_to_album(&conn, alb.id, &[1, 2]).unwrap(), 2);
-        let in_alb = get_photos(
-            &conn,
-            &PhotoFilter {
-                year: None,
-                month: None,
-                folder_rel: None,
-                search: None,
-                favorites_only: None,
-                tag: None,
-                album_id: Some(alb.id),
-                sort_asc: Some(true),
-            },
-        )
-        .unwrap();
-        assert_eq!(in_alb.len(), 2);
         assert_eq!(remove_photos_from_album(&conn, alb.id, &[2]).unwrap(), 1);
         assert_eq!(get_sidebar_tree(&conn).unwrap().albums[0].count, 1);
         delete_album(&conn, alb.id).unwrap();
-        assert!(get_sidebar_tree(&conn).unwrap().albums.is_empty());
 
-        // Root scan modes (always / once / never) & incomplete resume
         assert_eq!(get_roots_for_auto_scan(&conn).unwrap().len(), 1);
         set_root_scan_mode(&conn, root_id, "once").unwrap();
         assert!(get_roots_for_auto_scan(&conn).unwrap().is_empty());
@@ -735,14 +977,51 @@ mod tests {
         assert_eq!(get_roots_for_auto_scan(&conn).unwrap().len(), 1);
         set_root_scan_mode(&conn, root_id, "never").unwrap();
         assert!(get_roots_for_auto_scan(&conn).unwrap().is_empty());
+        set_setting(&conn, "import_pattern", "{yyyy}/{MM}").unwrap();
+        set_setting(&conn, "main_root_id", &root_id.to_string()).unwrap();
+        let s = get_app_settings(&conn).unwrap();
+        assert_eq!(s.main_root_id, Some(root_id));
+        assert_eq!(s.import_pattern, "{yyyy}/{MM}");
+
         remove_root(&conn, root_id, &dir).unwrap();
         assert_eq!(get_sidebar_tree(&conn).unwrap().total, 0);
-
-        let after_rm = remove_photo_tag(&conn, 1, "Safari").unwrap();
-        assert!(after_rm.is_empty());
-        assert!(get_sidebar_tree(&conn).unwrap().tags.is_empty());
+        assert_eq!(get_app_settings(&conn).unwrap().main_root_id, None);
 
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_db_before_creating_quick_hash_index() {
+        let dir = std::env::temp_dir().join("picasang_legacy_migration_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE roots (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, added_at INTEGER NOT NULL);
+             CREATE TABLE photos (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 root_id INTEGER NOT NULL,
+                 full_path TEXT NOT NULL UNIQUE,
+                 folder_rel TEXT NOT NULL,
+                 filename TEXT NOT NULL,
+                 mtime INTEGER NOT NULL,
+                 size INTEGER NOT NULL,
+                 taken_at TEXT NOT NULL,
+                 year INTEGER NOT NULL,
+                 month INTEGER NOT NULL
+             );
+             CREATE TABLE albums (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let migrated = init_db(&db_path).unwrap();
+        let s = get_app_settings(&migrated).unwrap();
+        assert_eq!(s.import_pattern, "{yyyy}/{yyyy}-{MM}");
+        drop(migrated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

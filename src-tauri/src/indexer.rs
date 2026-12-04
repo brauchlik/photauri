@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -37,10 +37,25 @@ struct ProcessedFile {
     taken_at: String,
     year: i32,
     month: i32,
+    caption: String,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    width: i64,
+    height: i64,
+    quick_hash: String,
     thumb_bytes: Option<Vec<u8>>,
 }
 
-fn is_supported_image(path: &Path) -> bool {
+struct ExifInfo {
+    date: Option<(String, i32, i32)>,
+    orientation: u32,
+    embedded_thumb: Option<Vec<u8>>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    caption: String,
+}
+
+pub fn is_supported_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -50,13 +65,86 @@ fn is_supported_image(path: &Path) -> bool {
     )
 }
 
-fn read_exif_info(path: &Path) -> (Option<(String, i32, i32)>, u32, Option<Vec<u8>>) {
+pub fn compute_quick_hash(path: &Path, size: u64) -> String {
+    const CHUNK: usize = 65536;
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let mut hash = FNV_OFFSET;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+    feed(&mut hash, &size.to_le_bytes());
+
+    let mut buf = vec![0u8; CHUNK];
+    let n_head = file.read(&mut buf).unwrap_or(0);
+    feed(&mut hash, &buf[..n_head]);
+
+    if size > CHUNK as u64 {
+        let tail_start = size.saturating_sub(CHUNK as u64).max(n_head as u64);
+        if tail_start < size && file.seek(SeekFrom::Start(tail_start)).is_ok() {
+            let n_tail = file.read(&mut buf).unwrap_or(0);
+            feed(&mut hash, &buf[..n_tail]);
+        }
+    }
+
+    format!("{:016x}_{}", hash, size)
+}
+
+fn parse_gps_coord(field: Option<&exif::Field>, ref_field: Option<&exif::Field>, neg_char: char) -> Option<f64> {
+    let field = field?;
+    let exif::Value::Rational(ref parts) = field.value else {
+        return None;
+    };
+    if parts.len() < 3 {
+        return None;
+    }
+    let deg = parts[0].to_f64();
+    let min = parts[1].to_f64();
+    let sec = parts[2].to_f64();
+    if !deg.is_finite() || !min.is_finite() || !sec.is_finite() {
+        return None;
+    }
+    let mut val = deg + min / 60.0 + sec / 3600.0;
+    if let Some(rf) = ref_field {
+        let r = rf.display_value().to_string();
+        if r.trim().to_ascii_uppercase().starts_with(neg_char) {
+            val = -val;
+        }
+    }
+    if val == 0.0 || val.abs() > 180.0 {
+        return None;
+    }
+    Some(val)
+}
+
+fn read_exif_info(path: &Path) -> ExifInfo {
     let Ok(file) = File::open(path) else {
-        return (None, 1, None);
+        return ExifInfo {
+            date: None,
+            orientation: 1,
+            embedded_thumb: None,
+            lat: None,
+            lon: None,
+            caption: String::new(),
+        };
     };
     let mut reader = BufReader::new(file);
     let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) else {
-        return (None, 1, None);
+        return ExifInfo {
+            date: None,
+            orientation: 1,
+            embedded_thumb: None,
+            lat: None,
+            lon: None,
+            caption: String::new(),
+        };
     };
 
     let orientation = exif_data
@@ -70,7 +158,6 @@ fn read_exif_info(path: &Path) -> (Option<(String, i32, i32)>, u32, Option<Vec<u
 
     let parsed_date = date_field.and_then(|f| {
         let s = f.display_value().to_string();
-        // EXIF format is typically "YYYY-MM-DD HH:MM:SS" or "YYYY:MM:DD HH:MM:SS"
         let normalized = if s.len() >= 10 {
             let date_part = s[..10].replace(':', "-");
             let rest = &s[10..];
@@ -86,6 +173,27 @@ fn read_exif_info(path: &Path) -> (Option<(String, i32, i32)>, u32, Option<Vec<u
             None
         }
     });
+
+    let lat = parse_gps_coord(
+        exif_data.get_field(Tag::GPSLatitude, In::PRIMARY),
+        exif_data.get_field(Tag::GPSLatitudeRef, In::PRIMARY),
+        'S',
+    )
+    .filter(|v| v.abs() <= 90.0);
+    let lon = parse_gps_coord(
+        exif_data.get_field(Tag::GPSLongitude, In::PRIMARY),
+        exif_data.get_field(Tag::GPSLongitudeRef, In::PRIMARY),
+        'W',
+    );
+    let (lat, lon) = match (lat, lon) {
+        (Some(la), Some(lo)) => (Some(la), Some(lo)),
+        _ => (None, None),
+    };
+
+    let caption = exif_data
+        .get_field(Tag::ImageDescription, In::PRIMARY)
+        .map(clean_exif_text)
+        .unwrap_or_default();
 
     let embedded_thumb = (|| -> Option<Vec<u8>> {
         let off = exif_data
@@ -106,10 +214,102 @@ fn read_exif_info(path: &Path) -> (Option<(String, i32, i32)>, u32, Option<Vec<u
         None
     })();
 
-    (parsed_date, orientation, embedded_thumb)
+    ExifInfo {
+        date: parsed_date,
+        orientation,
+        embedded_thumb,
+        lat,
+        lon,
+        caption,
+    }
 }
 
-fn apply_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
+#[derive(Debug, Serialize, Default)]
+pub struct ExifDetails {
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens_model: Option<String>,
+    pub exposure_time: Option<String>,
+    pub f_number: Option<String>,
+    pub iso: Option<String>,
+    pub focal_length: Option<String>,
+    pub focal_length_35mm: Option<String>,
+    pub flash: Option<String>,
+    pub orientation: Option<u32>,
+}
+
+fn clean_exif_text(field: &exif::Field) -> String {
+    let raw = match &field.value {
+        exif::Value::Ascii(chunks) => chunks
+            .iter()
+            .filter_map(|c| {
+                let s = String::from_utf8_lossy(c)
+                    .trim_matches(|ch: char| ch == '\0' || ch == '"' || ch == ',' || ch.is_whitespace())
+                    .to_string();
+                if s.is_empty() { None } else { Some(s) }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => field
+            .display_value()
+            .to_string()
+            .trim_matches(|ch: char| ch == '\0' || ch == '"' || ch == ',' || ch.is_whitespace())
+            .to_string(),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().all(|c| c == '"' || c == ',' || c.is_whitespace())
+        || trimmed.eq_ignore_ascii_case("OLYMPUS DIGITAL CAMERA")
+        || trimmed.eq_ignore_ascii_case("SONY DSC")
+        || trimmed.eq_ignore_ascii_case("DIGITAL CAMERA")
+    {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn read_exif_details(path: &Path) -> ExifDetails {
+    let Ok(file) = File::open(path) else {
+        return ExifDetails::default();
+    };
+    let mut reader = BufReader::new(file);
+    let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) else {
+        return ExifDetails::default();
+    };
+    let text_tag = |tag: Tag| -> Option<String> {
+        exif_data
+            .get_field(tag, In::PRIMARY)
+            .map(clean_exif_text)
+            .filter(|s| !s.is_empty())
+    };
+    let disp_tag = |tag: Tag| -> Option<String> {
+        exif_data
+            .get_field(tag, In::PRIMARY)
+            .map(|f| f.display_value().with_unit(&exif_data).to_string().trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    ExifDetails {
+        camera_make: text_tag(Tag::Make),
+        camera_model: text_tag(Tag::Model),
+        lens_model: text_tag(Tag::LensModel),
+        exposure_time: disp_tag(Tag::ExposureTime),
+        f_number: disp_tag(Tag::FNumber),
+        iso: disp_tag(Tag::PhotographicSensitivity).map(|s| format!("ISO {}", s)),
+        focal_length: disp_tag(Tag::FocalLength),
+        focal_length_35mm: disp_tag(Tag::FocalLengthIn35mmFilm),
+        flash: disp_tag(Tag::Flash),
+        orientation: exif_data
+            .get_field(Tag::Orientation, In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0)),
+    }
+}
+
+pub fn read_orientation(path: &Path) -> u32 {
+    read_exif_info(path).orientation
+}
+
+pub fn apply_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
     match orientation {
         2 => img.fliph(),
         3 => img.rotate180(),
@@ -160,6 +360,28 @@ fn build_thumbnail_bytes(
     encode_jpeg(&oriented)
 }
 
+pub fn rebuild_thumb_for_path(path: &Path, thumb_path: &Path) -> bool {
+    let info = read_exif_info(path);
+    if let Some(bytes) = build_thumbnail_bytes(path, info.orientation, info.embedded_thumb) {
+        return fs::write(thumb_path, bytes).is_ok();
+    }
+    false
+}
+
+pub fn write_thumb_from_rgb(rgb: &image::RgbImage, thumb_path: &Path) -> bool {
+    let (w, h) = rgb.dimensions();
+    let dyn_img = image::DynamicImage::ImageRgb8(rgb.clone());
+    let small = if w > 360 || h > 360 {
+        dyn_img.resize(360, 360, FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    if let Some(bytes) = encode_jpeg(&small) {
+        return fs::write(thumb_path, bytes).is_ok();
+    }
+    false
+}
+
 pub fn scan_root(
     app: &AppHandle,
     db_path: &Path,
@@ -191,25 +413,36 @@ fn load_existing_thumbs(thumbs_dir: &Path) -> HashSet<i64> {
     set
 }
 
-fn process_and_commit_chunk(
+fn compute_folder_rel(dir: &Path, root: &Path, root_name: &str) -> String {
+    let rel = dir
+        .strip_prefix(root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    if rel.is_empty() {
+        root_name.to_string()
+    } else {
+        rel
+    }
+}
+
+fn index_chunk_to_db(
     conn: &mut rusqlite::Connection,
     thumbs_dir: &Path,
     root_id: i64,
     chunk: &[DiscoveredFile],
-    processed_count: &mut usize,
-    total_to_process: usize,
-    on_progress: &(dyn Fn(ScanProgress) + Sync + Send),
 ) -> Result<(), String> {
     if chunk.is_empty() {
         return Ok(());
     }
 
+    let _ = fs::create_dir_all(thumbs_dir);
     let processed: Vec<ProcessedFile> = chunk
         .par_iter()
         .map(|f| {
             let p = PathBuf::from(&f.full_path);
-            let (exif_date, orientation, embedded_thumb) = read_exif_info(&p);
-            let (taken_at, year, month) = if let Some((dt, y, m)) = exif_date {
+            let info = read_exif_info(&p);
+            let (taken_at, year, month) = if let Some((dt, y, m)) = info.date {
                 (dt, y, m)
             } else {
                 let dt: DateTime<Local> = DateTime::from_timestamp(f.mtime, 0)
@@ -222,7 +455,15 @@ fn process_and_commit_chunk(
                 )
             };
 
-            let thumb_bytes = build_thumbnail_bytes(&p, orientation, embedded_thumb);
+            let (raw_w, raw_h) = image::image_dimensions(&p).unwrap_or((0, 0));
+            let (width, height) = if (5..=8).contains(&info.orientation) {
+                (raw_h as i64, raw_w as i64)
+            } else {
+                (raw_w as i64, raw_h as i64)
+            };
+
+            let quick_hash = compute_quick_hash(&p, f.size.max(0) as u64);
+            let thumb_bytes = build_thumbnail_bytes(&p, info.orientation, info.embedded_thumb);
 
             ProcessedFile {
                 full_path: f.full_path.clone(),
@@ -233,22 +474,23 @@ fn process_and_commit_chunk(
                 taken_at,
                 year,
                 month,
+                caption: info.caption,
+                lat: info.lat,
+                lon: info.lon,
+                width,
+                height,
+                quick_hash,
                 thumb_bytes,
             }
         })
         .collect();
 
-    let last_folder = chunk
-        .last()
-        .map(|f| f.folder_rel.as_str())
-        .unwrap_or_default();
-
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     {
         let mut insert_stmt = tx
             .prepare_cached(
-                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month, caption, lat, lon, width, height, quick_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(full_path) DO UPDATE SET
                     folder_rel = excluded.folder_rel,
                     filename = excluded.filename,
@@ -256,7 +498,13 @@ fn process_and_commit_chunk(
                     size = excluded.size,
                     taken_at = excluded.taken_at,
                     year = excluded.year,
-                    month = excluded.month
+                    month = excluded.month,
+                    caption = CASE WHEN photos.caption = '' THEN excluded.caption ELSE photos.caption END,
+                    lat = excluded.lat,
+                    lon = excluded.lon,
+                    width = excluded.width,
+                    height = excluded.height,
+                    quick_hash = excluded.quick_hash
                  RETURNING id",
             )
             .map_err(|e| e.to_string())?;
@@ -273,7 +521,13 @@ fn process_and_commit_chunk(
                         item.size,
                         item.taken_at,
                         item.year,
-                        item.month
+                        item.month,
+                        item.caption,
+                        item.lat,
+                        item.lon,
+                        item.width,
+                        item.height,
+                        item.quick_hash
                     ],
                     |r| r.get(0),
                 )
@@ -286,13 +540,35 @@ fn process_and_commit_chunk(
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn process_and_commit_chunk(
+    conn: &mut rusqlite::Connection,
+    thumbs_dir: &Path,
+    root_id: i64,
+    chunk: &[DiscoveredFile],
+    processed_count: &mut usize,
+    total_to_process: usize,
+    on_progress: &(dyn Fn(ScanProgress) + Sync + Send),
+) -> Result<(), String> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+
+    index_chunk_to_db(conn, thumbs_dir, root_id, chunk)?;
+
+    let last_folder = chunk
+        .last()
+        .map(|f| f.folder_rel.as_str())
+        .unwrap_or_default();
 
     *processed_count += chunk.len();
     on_progress(ScanProgress {
         phase: "batch".into(),
         current: *processed_count,
         total: total_to_process,
-        message: format!("{} Fotos indiziert — {}", *processed_count, last_folder),
+        message: format!("{} photos indexed — {}", *processed_count, last_folder),
     });
 
     Ok(())
@@ -311,7 +587,7 @@ pub fn scan_root_with_progress(
         phase: "discovering".into(),
         current: 0,
         total: 0,
-        message: format!("Durchsuche {}…", root_path),
+        message: format!("Scanning {}...", root_path),
     });
 
     let scan_start = Instant::now();
@@ -324,7 +600,7 @@ pub fn scan_root_with_progress(
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Stammordner".into());
+        .unwrap_or_else(|| "Root".into());
 
     let mut seen_paths = HashSet::new();
     let mut dir_queue = VecDeque::new();
@@ -341,23 +617,14 @@ pub fn scan_root_with_progress(
             Ok(e) => e,
             Err(err) => {
                 if dirs_scanned == 0 && dir == root {
-                    return Err(format!("Ordner nicht erreichbar ({}): {}", root_path, err));
+                    return Err(format!("Folder unavailable ({}): {}", root_path, err));
                 }
                 continue;
             }
         };
         dirs_scanned += 1;
 
-        let rel = dir
-            .strip_prefix(root)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let folder_rel = if rel.is_empty() {
-            root_name.clone()
-        } else {
-            rel
-        };
+        let folder_rel = compute_folder_rel(&dir, root, &root_name);
 
         let mut subdirs = Vec::new();
         for entry in entries.flatten() {
@@ -369,6 +636,12 @@ pub fn scan_root_with_progress(
             }
             let path = entry.path();
             if ft.is_dir() {
+                let dir_name = entry.file_name();
+                if let Some(s) = dir_name.to_str() {
+                    if s.eq_ignore_ascii_case(".picasaoriginals") || s.eq_ignore_ascii_case(".originals") {
+                        continue;
+                    }
+                }
                 subdirs.push(path);
                 continue;
             }
@@ -448,7 +721,7 @@ pub fn scan_root_with_progress(
                 current: processed_count,
                 total: total_needing_work,
                 message: format!(
-                    "Durchsuche ({} Ordner, {} Fotos gefunden) — {}",
+                    "Scanning ({} folders, {} photos found) — {}",
                     dirs_scanned, discovered_count, folder_rel
                 ),
             });
@@ -488,9 +761,9 @@ pub fn scan_root_with_progress(
     let _ = db::set_root_incomplete(&conn, root_id, false);
     let elapsed = scan_start.elapsed().as_secs_f64();
     let msg = if processed_count == 0 && to_delete.is_empty() {
-        format!("Alles aktuell ({} Fotos in {:.2} s)", discovered_count, elapsed)
+        format!("Up to date ({} photos in {:.2} s)", discovered_count, elapsed)
     } else {
-        format!("{} Fotos indiziert ({:.2} s)", processed_count, elapsed)
+        format!("{} photos indexed ({:.2} s)", processed_count, elapsed)
     };
     on_progress(ScanProgress {
         phase: "done".into(),
@@ -500,6 +773,306 @@ pub fn scan_root_with_progress(
     });
 
     Ok(())
+}
+
+pub fn extract_import_date(path: &Path, mtime: i64) -> (i32, u32, u32) {
+    if let Ok(file) = File::open(path) {
+        let mut reader = BufReader::new(file);
+        if let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) {
+            let date_field = exif_data
+                .get_field(Tag::DateTimeOriginal, In::PRIMARY)
+                .or_else(|| exif_data.get_field(Tag::DateTime, In::PRIMARY));
+            if let Some(f) = date_field {
+                let s = f.display_value().to_string();
+                let clean = if s.len() >= 10 {
+                    s[..10].replace(':', "-")
+                } else {
+                    s
+                };
+                let parts: Vec<&str> = clean.split('-').collect();
+                if parts.len() >= 3 {
+                    if let (Ok(y), Ok(m), Ok(d)) = (
+                        parts[0].parse::<i32>(),
+                        parts[1].parse::<u32>(),
+                        parts[2].parse::<u32>(),
+                    ) {
+                        if y > 1900 && (1..=12).contains(&m) && (1..=31).contains(&d) {
+                            return (y, m, d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dt: DateTime<Local> = DateTime::from_timestamp(mtime, 0)
+        .map(|u| u.with_timezone(&Local))
+        .unwrap_or_else(Local::now);
+    (dt.year(), dt.month(), dt.day())
+}
+
+pub fn format_import_rel(pattern: &str, year: i32, month: u32, day: u32) -> PathBuf {
+    let raw = if pattern.trim().is_empty() {
+        "{yyyy}/{yyyy}-{MM}"
+    } else {
+        pattern.trim()
+    };
+    let yy = format!("{:02}", year.rem_euclid(100));
+    let replaced = raw
+        .replace("{yyyy}", &format!("{:04}", year))
+        .replace("{yy}", &yy)
+        .replace("{MM}", &format!("{:02}", month))
+        .replace("{M}", &month.to_string())
+        .replace("{dd}", &format!("{:02}", day))
+        .replace("{d}", &day.to_string())
+        .replace('\\', "/");
+
+    let mut rel = PathBuf::new();
+    for seg in replaced.split('/') {
+        let clean = seg
+            .trim()
+            .replace([':', '*', '?', '"', '<', '>', '|'], "_");
+        if clean.is_empty() || clean == "." || clean == ".." {
+            continue;
+        }
+        rel.push(clean);
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(format!("{:04}", year));
+        rel.push(format!("{:04}-{:02}", year, month));
+    }
+    rel
+}
+
+fn unique_dest_path(dest_dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dest_dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let src = Path::new(filename);
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+    for idx in 2..10000 {
+        let alt_name = if ext.is_empty() {
+            format!("{}_{}", stem, idx)
+        } else {
+            format!("{}_{}.{}", stem, idx, ext)
+        };
+        let alt = dest_dir.join(alt_name);
+        if !alt.exists() {
+            return alt;
+        }
+    }
+    dest_dir.join(filename)
+}
+
+pub fn import_folder_with_progress(
+    db_path: &Path,
+    thumbs_dir: &Path,
+    target_root_id: i64,
+    target_root_path: &str,
+    source_dir: &Path,
+    pattern: &str,
+    on_progress: &(dyn Fn(ScanProgress) + Sync + Send),
+) -> Result<(usize, usize), String> {
+    if !source_dir.is_dir() {
+        return Err(format!("Import folder unavailable: {}", source_dir.display()));
+    }
+    let target_root = Path::new(target_root_path);
+    if !target_root.is_dir() {
+        return Err(format!("Main Photo Library unavailable: {}", target_root_path));
+    }
+    let target_root_name = target_root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Root".into());
+
+    on_progress(ScanProgress {
+        phase: "discovering".into(),
+        current: 0,
+        total: 0,
+        message: format!("Scanning import source {}...", source_dir.display()),
+    });
+
+    let mut source_files: Vec<(PathBuf, String, i64, i64)> = Vec::new();
+    let mut dir_queue = VecDeque::new();
+    dir_queue.push_back(source_dir.to_path_buf());
+
+    while let Some(dir) = dir_queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                if let Some(s) = entry.file_name().to_str() {
+                    if s.eq_ignore_ascii_case(".picasaoriginals") || s.eq_ignore_ascii_case(".originals") {
+                        continue;
+                    }
+                }
+                subdirs.push(p);
+                continue;
+            }
+            if !ft.is_file() || !is_supported_image(&p) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let size = meta.len() as i64;
+            let filename = entry.file_name().to_string_lossy().to_string();
+            source_files.push((p, filename, mtime, size));
+        }
+        subdirs.sort();
+        for s in subdirs.into_iter().rev() {
+            dir_queue.push_front(s);
+        }
+    }
+
+    let mut conn = db::init_db(db_path).map_err(|e| e.to_string())?;
+    let (mut known_hashes, mut known_name_sizes) =
+        db::get_existing_fingerprints_for_root(&conn, target_root_id).map_err(|e| e.to_string())?;
+
+    const IMPORT_BATCH_SIZE: usize = 12;
+    let total = source_files.len();
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut pending_batch: Vec<DiscoveredFile> = Vec::with_capacity(IMPORT_BATCH_SIZE);
+    let mut pending_folder: Option<String> = None;
+
+    let flush_batch = |conn: &mut rusqlite::Connection,
+                       batch: &mut Vec<DiscoveredFile>,
+                       current: usize,
+                       imported: usize,
+                       skipped: usize|
+     -> Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        index_chunk_to_db(conn, thumbs_dir, target_root_id, batch)?;
+        batch.clear();
+        on_progress(ScanProgress {
+            phase: "import_batch".into(),
+            current,
+            total,
+            message: format!(
+                "Importing ({}/{}): {} copied, {} skipped",
+                current, total, imported, skipped
+            ),
+        });
+        Ok(())
+    };
+
+    for (idx, (src_path, filename, mtime, size)) in source_files.into_iter().enumerate() {
+        let mut flushed_this_step = false;
+        let qhash = compute_quick_hash(&src_path, size.max(0) as u64);
+        let name_key = (filename.to_ascii_lowercase(), size);
+
+        if (!qhash.is_empty() && known_hashes.contains(&qhash)) || known_name_sizes.contains(&name_key) {
+            skipped += 1;
+        } else {
+            let (year, month, day) = extract_import_date(&src_path, mtime);
+            let rel_dir = format_import_rel(pattern, year, month, day);
+            let dest_dir = target_root.join(&rel_dir);
+            fs::create_dir_all(&dest_dir).map_err(|e| format!("Could not create folder: {e}"))?;
+            let folder_rel = compute_folder_rel(&dest_dir, target_root, &target_root_name);
+
+            if pending_folder.as_deref() != Some(folder_rel.as_str()) && !pending_batch.is_empty() {
+                flush_batch(&mut conn, &mut pending_batch, idx, imported, skipped)?;
+                flushed_this_step = true;
+            }
+
+            let direct_dest = dest_dir.join(&filename);
+            let already_on_disk = if let Ok(meta) = fs::metadata(&direct_dest) {
+                let d_size = meta.len() as u64;
+                !qhash.is_empty() && compute_quick_hash(&direct_dest, d_size) == qhash
+            } else {
+                false
+            };
+
+            let indexed_path = if already_on_disk {
+                skipped += 1;
+                if !qhash.is_empty() {
+                    known_hashes.insert(qhash);
+                }
+                known_name_sizes.insert(name_key);
+                Some(direct_dest)
+            } else {
+                let dest_path = unique_dest_path(&dest_dir, &filename);
+                fs::copy(&src_path, &dest_path).map_err(|e| format!("Copy failed ({}): {e}", filename))?;
+                imported += 1;
+                if !qhash.is_empty() {
+                    known_hashes.insert(qhash);
+                }
+                known_name_sizes.insert(name_key);
+                Some(dest_path)
+            };
+
+            if let Some(p) = indexed_path {
+                let (dest_mtime, dest_size) = fs::metadata(&p)
+                    .map(|m| {
+                        let mt = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(mtime);
+                        (mt, m.len() as i64)
+                    })
+                    .unwrap_or((mtime, size));
+                let dest_name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or(filename);
+                pending_folder = Some(folder_rel.clone());
+                pending_batch.push(DiscoveredFile {
+                    full_path: p.to_string_lossy().to_string(),
+                    folder_rel,
+                    filename: dest_name,
+                    mtime: dest_mtime,
+                    size: dest_size,
+                });
+                if pending_batch.len() >= IMPORT_BATCH_SIZE {
+                    flush_batch(&mut conn, &mut pending_batch, idx + 1, imported, skipped)?;
+                    flushed_this_step = true;
+                }
+            }
+        }
+
+        if idx + 1 == total && !pending_batch.is_empty() {
+            flush_batch(&mut conn, &mut pending_batch, idx + 1, imported, skipped)?;
+            flushed_this_step = true;
+        }
+
+        if !flushed_this_step && ((idx + 1) % 10 == 0 || idx + 1 == total) {
+            on_progress(ScanProgress {
+                phase: "importing".into(),
+                current: idx + 1,
+                total,
+                message: format!(
+                    "Importing ({}/{}): {} copied, {} skipped",
+                    idx + 1,
+                    total,
+                    imported,
+                    skipped
+                ),
+            });
+        }
+    }
+
+    Ok((imported, skipped))
 }
 
 #[cfg(test)]
@@ -548,6 +1121,83 @@ mod tests {
         let conn = db::init_db(&db_path).unwrap();
         assert_eq!(db::get_sidebar_tree(&conn).unwrap().total, 2);
         drop(conn);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quick_hash_and_import_deduplicates() {
+        let base = std::env::temp_dir().join("picasang_import_test");
+        let _ = fs::remove_dir_all(&base);
+        let lib_dir = base.join("library");
+        let src_dir = base.join("phone_dcim");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let img = image::RgbImage::from_pixel(24, 24, image::Rgb([30, 120, 200]));
+        let src1 = src_dir.join("IMG_001.jpg");
+        img.save(&src1).unwrap();
+        // Renamed copy with identical bytes should be skipped by quick_hash
+        let src1_dup = src_dir.join("IMG_001_COPY.jpg");
+        fs::copy(&src1, &src1_dup).unwrap();
+
+        let img2 = image::RgbImage::from_pixel(32, 24, image::Rgb([210, 80, 40]));
+        let src2 = src_dir.join("IMG_002.png");
+        img2.save(&src2).unwrap();
+
+        let h1 = compute_quick_hash(&src1, fs::metadata(&src1).unwrap().len());
+        let h1_dup = compute_quick_hash(&src1_dup, fs::metadata(&src1_dup).unwrap().len());
+        assert_eq!(h1, h1_dup);
+        assert!(!h1.is_empty());
+
+        let rel = format_import_rel("{yyyy}/{yyyy}-{MM}", 2026, 7, 5);
+        assert_eq!(rel, PathBuf::from("2026").join("2026-07"));
+
+        let db_path = base.join("library.db");
+        let thumbs_dir = base.join("thumbs");
+        let conn = db::init_db(&db_path).unwrap();
+        let lib_str = lib_dir.to_string_lossy().to_string();
+        let root_id = db::add_or_get_root(&conn, &lib_str).unwrap();
+        drop(conn);
+
+        let phases = std::sync::Mutex::new(Vec::new());
+        let (imported, skipped) = import_folder_with_progress(
+            &db_path,
+            &thumbs_dir,
+            root_id,
+            &lib_str,
+            &src_dir,
+            "{yyyy}/{yyyy}-{MM}",
+            &|p| {
+                if let Ok(mut guard) = phases.lock() {
+                    guard.push(p.phase);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(imported, 2);
+        assert_eq!(skipped, 1);
+        assert!(phases.lock().unwrap().iter().any(|p| p == "import_batch"));
+
+        // Imported photos and thumbnails are already indexed live; re-importing skips all 3
+        let conn_check = db::init_db(&db_path).unwrap();
+        let tree = db::get_sidebar_tree(&conn_check).unwrap();
+        assert_eq!(tree.total, 2);
+        assert!(!tree.folders.is_empty());
+        drop(conn_check);
+
+        let (imported2, skipped2) = import_folder_with_progress(
+            &db_path,
+            &thumbs_dir,
+            root_id,
+            &lib_str,
+            &src_dir,
+            "{yyyy}/{yyyy}-{MM}",
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(imported2, 0);
+        assert_eq!(skipped2, 3);
 
         let _ = fs::remove_dir_all(&base);
     }

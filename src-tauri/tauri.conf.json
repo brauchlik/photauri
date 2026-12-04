@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "FotoKiste",
+  "productName": "Photauri",
   "version": "0.1.0",
-  "identifier": "ch.gaston.fotokiste",
+  "identifier": "ch.gaston.photauri",
   "build": {
     "frontendDist": "../ui"
   },
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "FotoKiste",
+        "title": "Photauri",
         "width": 1280,
         "height": 840,
         "minWidth": 800,
@@ -24,6 +24,13 @@
     }
   },
   "bundle": {
-    "active": false
+    "active": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
   }
 }

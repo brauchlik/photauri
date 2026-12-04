@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e2228"/>
+      <stop offset="100%" stop-color="#121418"/>
+    </linearGradient>
+    <linearGradient id="horn" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#dce7f4"/>
+      <stop offset="100%" stop-color="#7c98b6"/>
+    </linearGradient>
+    <radialGradient id="lens" cx="0.4" cy="0.35" r="0.65">
+      <stop offset="0%" stop-color="#2e3b4e"/>
+      <stop offset="65%" stop-color="#161b22"/>
+      <stop offset="100%" stop-color="#0d1014"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg2)" stroke="#2c313a" stroke-width="2.5"/>
+  <!-- Sweeping Taurus horns -->
+  <path d="M56 54 C54 92 78 118 128 118 C178 118 202 92 200 54 C188 78 164 92 128 92 C92 92 68 78 56 54 Z" fill="url(#horn)"/>
+  <!-- Camera lens body -->
+  <circle cx="128" cy="148" r="56" fill="#20252d" stroke="#8fa8c4" stroke-width="4"/>
+  <circle cx="128" cy="148" r="43" fill="url(#lens)" stroke="#3b4656" stroke-width="2"/>
+  <!-- Aperture blades motif -->
+  <g stroke="#8fa8c4" stroke-width="2" opacity="0.65" fill="none">
+    <circle cx="128" cy="148" r="22"/>
+    <line x1="128" y1="105" x2="144" y2="132"/>
+    <line x1="166" y1="126" x2="149" y2="152"/>
+    <line x1="166" y1="170" x2="134" y2="170"/>
+    <line x1="128" y1="191" x2="112" y2="164"/>
+    <line x1="90" y1="170" x2="107" y2="144"/>
+    <line x1="90" y1="126" x2="122" y2="126"/>
+  </g>
+  <!-- Specular glass glint & warm accent -->
+  <circle cx="114" cy="134" r="7" fill="#e6f0fa" opacity="0.35"/>
+  <circle cx="128" cy="148" r="7" fill="#d9b45b" opacity="0.9"/>
+</svg>

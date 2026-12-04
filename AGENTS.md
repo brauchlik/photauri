@@ -28,7 +28,7 @@ Ein bewusst schlichter, schneller lokaler Foto-Browser im Geiste von **Picasa 3*
 
 ## Regeln
 
-1. **Foto-Ordner niemals verändern:** Originale werden ausschließlich lesend angefasst. Index, Thumbnails und virtuelle Alben/Tags liegen getrennt im App-Local-Data-Ordner.
+1. **Foto-Ordner grundsätzlich read-only:** Beim Scannen & Anzeigen werden Originale ausschließlich lesend angefasst. Index, Thumbnails und virtuelle Alben/Tags liegen getrennt im konfigurierten lokalen Datenordner (`library.db` + `thumbs/`). Nur beim expliziten **„Speichern“** einer Bildbearbeitung wird das unberührte Original zuvor in `.picasaoriginals` gesichert.
 2. **Schlicht bleiben:** Jede neue Funktion muss sich der Frage stellen, ob sie das Interface unruhiger macht.
 3. **Erst fragen / kein blindes Committen:** Nichts wird ohne Kurts OK committed.
 
