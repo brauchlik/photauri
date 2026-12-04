@@ -68,6 +68,17 @@
           </button>
         </div>
 
+        <div class="nav-section" data-section="albums">
+          <div class="nav-heading nav-heading-row nav-section-toggle" data-toggle="albums">
+            <span><span class="sec-arrow">▾</span> Albums</span>
+            <button id="btn-new-album" class="nav-add-btn" title="Create new album">+</button>
+          </div>
+          <div id="album-new-row" class="album-new-row hidden">
+            <input id="album-new-input" class="album-new-input" type="text" placeholder="Album name..." />
+          </div>
+          <div id="albums-tree" class="nav-list"></div>
+        </div>
+
         <div class="nav-section" data-section="years">
           <div class="nav-heading nav-section-toggle" data-toggle="years">
             <span><span class="sec-arrow">▾</span> Timeline</span>
@@ -80,17 +91,6 @@
             <span><span class="sec-arrow">▾</span> Tags</span>
           </div>
           <div id="tags-tree" class="nav-list"></div>
-        </div>
-
-        <div class="nav-section" data-section="albums">
-          <div class="nav-heading nav-heading-row nav-section-toggle" data-toggle="albums">
-            <span><span class="sec-arrow">▾</span> Albums</span>
-            <button id="btn-new-album" class="nav-add-btn" title="Create new album">+</button>
-          </div>
-          <div id="album-new-row" class="album-new-row hidden">
-            <input id="album-new-input" class="album-new-input" type="text" placeholder="Album name..." />
-          </div>
-          <div id="albums-tree" class="nav-list"></div>
         </div>
 
         <div class="nav-section" data-section="folders">

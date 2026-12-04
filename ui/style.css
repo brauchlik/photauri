@@ -616,6 +616,28 @@ html, body {
   color: var(--text-muted);
 }
 
+.day-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.day-select-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.day-select-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+
 .photo-card {
   position: relative;
   aspect-ratio: 1 / 1;

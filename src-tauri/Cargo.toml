@@ -1,6 +1,6 @@
 [package]
 name = "photauri"
-version = "0.2.0"
+version = "0.2.1"
 description = "Schlichter lokaler Foto-Browser"
 authors = ["Kurt & Gaston"]
 edition = "2021"

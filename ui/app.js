@@ -162,6 +162,11 @@
       const chk = card.querySelector(".card-check");
       if (chk) chk.textContent = isSel ? "✓" : "";
     });
+    document.querySelectorAll(".day-select-btn").forEach((btn) => {
+      const ids = btn._dayPhotoIds || [];
+      const allSelected = ids.length > 0 && ids.every((id) => state.selectedIds.has(id));
+      btn.textContent = allSelected ? "Deselect" : "Select all";
+    });
   }
 
   function clearSelection() {
@@ -782,11 +787,16 @@
     }
     empty.classList.add("hidden");
 
-    const dayCounts = state.groupByDay ? new Map() : null;
-    if (dayCounts) {
+    const dayBuckets = state.groupByDay ? new Map() : null;
+    if (dayBuckets) {
       for (const p of photos) {
         const dk = (p.taken_at || "").slice(0, 10) || "Unknown";
-        dayCounts.set(dk, (dayCounts.get(dk) || 0) + 1);
+        let arr = dayBuckets.get(dk);
+        if (!arr) {
+          arr = [];
+          dayBuckets.set(dk, arr);
+        }
+        arr.push(p.id);
       }
     }
 
@@ -798,16 +808,37 @@
         const dk = (p.taken_at || "").slice(0, 10) || "Unknown";
         if (dk !== lastDay) {
           lastDay = dk;
+          const ids = dayBuckets.get(dk) || [];
           const hdr = document.createElement("div");
           hdr.className = "day-header";
           const title = document.createElement("span");
           title.textContent = formatDayHeading(dk);
+
+          const meta = document.createElement("span");
+          meta.className = "day-meta";
+
+          const selBtn = document.createElement("button");
+          selBtn.type = "button";
+          selBtn.className = "day-select-btn";
+          selBtn._dayPhotoIds = ids;
+          selBtn.textContent = "Select all";
+          selBtn.onclick = () => {
+            const allSelected = ids.length > 0 && ids.every((id) => state.selectedIds.has(id));
+            for (const id of ids) {
+              if (allSelected) state.selectedIds.delete(id);
+              else state.selectedIds.add(id);
+            }
+            updateSelectionUI();
+          };
+
           const cnt = document.createElement("span");
           cnt.className = "day-count";
-          const n = dayCounts.get(dk) || 0;
-          cnt.textContent = `${n} ${n === 1 ? "photo" : "photos"}`;
+          cnt.textContent = `${ids.length} ${ids.length === 1 ? "photo" : "photos"}`;
+
+          meta.appendChild(selBtn);
+          meta.appendChild(cnt);
           hdr.appendChild(title);
-          hdr.appendChild(cnt);
+          hdr.appendChild(meta);
           frag.appendChild(hdr);
         }
       }
@@ -1833,6 +1864,17 @@
         e.preventDefault();
         state.photos.forEach((p) => state.selectedIds.add(p.id));
         updateSelectionUI();
+      } else if (!inInput && (e.key === "Home" || e.key === "End")) {
+        if (
+          el("album-modal").classList.contains("hidden") &&
+          el("folder-modal").classList.contains("hidden")
+        ) {
+          const main = document.querySelector(".main-area");
+          if (main) {
+            e.preventDefault();
+            main.scrollTop = e.key === "Home" ? 0 : main.scrollHeight;
+          }
+        }
       } else if (!inInput && (e.key === "h" || e.key === "H") && state.selectedIds.size > 0) {
         e.preventDefault();
         const hide = !state.filter.hidden_only;
@@ -1850,6 +1892,17 @@
     if (e.key === "Escape") closeLightbox();
     else if (e.key === "ArrowLeft") { stopSlideshowTimer(); stepLightbox(-1); }
     else if (e.key === "ArrowRight") { stopSlideshowTimer(); stepLightbox(1); }
+    else if (e.key === "Home" && state.photos.length > 0) {
+      e.preventDefault();
+      stopSlideshowTimer();
+      state.lightboxIndex = 0;
+      renderLightboxPhoto();
+    } else if (e.key === "End" && state.photos.length > 0) {
+      e.preventDefault();
+      stopSlideshowTimer();
+      state.lightboxIndex = state.photos.length - 1;
+      renderLightboxPhoto();
+    }
     else if (e.key === " ") { e.preventDefault(); toggleSlideshow(); }
     else if (e.key === "h" || e.key === "H") {
       const p = state.photos[state.lightboxIndex];
