@@ -2,28 +2,28 @@
 
 # Picauri
 
-Schlichter, schneller lokaler Foto-Browser mit Rust + Tauri — im Geiste von Picasa 3, ohne Cloud, Gesichtserkennung oder überladene Bearbeitung.
+A simple, fast local photo browser built with Rust + Tauri — in the spirit of Picasa 3, with no cloud, no face recognition and no bloated editing tools.
 
-## Funktionen
+## Features
 
-- **Ordner sind die Wahrheit:** Foto-Ordner werden nur lesend gescannt und in einer SQLite-Datenbank (`library.db` + Thumbnail-Cache) indexiert.
-- **Sammlungen links:** Favoriten, Alben, Zeitleiste (Jahr/Monat) und Ordner mit aufklappbaren Unterordnern.
-- **Galerie in der Mitte:** Fotos oder Karten (Alben, Ordner, Monate), je nach Sammlung.
-- **Ansichtsleiste unten:** Optionen pro Sammlungstyp — Favoriten, nach Tag gruppieren, Unterordner als Karten, Bilder aus Unterordnern einbeziehen, Slideshow, Sortierung, Größe.
-- **`[+]` Inhalt hinzufügen:** Ordner zur Bibliothek (immer / einmal scannen), Fotos in die Hauptbibliothek importieren (Duplikate werden übersprungen), Picasa-3-Datenbank importieren (Ordner, Alben, Sterne, Beschriftungen, Tags).
-- **Lightbox & Diashow:** `←` `→` `Space` `Esc`, Eigenschaften und einfache Weißabgleich-Korrektur (Original wird vorher in `.picasaoriginals` gesichert).
+- **Folders are the source of truth:** photo folders are only read, never modified, and indexed into a SQLite database (`library.db` + thumbnail cache).
+- **Collections on the left:** Favorites, Albums, Timeline (year/month) and Folders with expandable sub-folders.
+- **Gallery in the middle:** photos or cards (albums, folders, months), depending on the collection.
+- **View bar at the bottom:** options per collection type — favorites only, group by day, sub-folders as cards, include images of sub-folders, slideshow, sort order, thumbnail size.
+- **`[+]` Add content:** add a folder to the library (scan always / once), import photos into the main library (duplicates are skipped), or import a Picasa 3 database (folders, albums, stars, captions, tags).
+- **Lightbox & slideshow:** `←` `→` `Space` `Esc`, photo properties and simple white-balance correction (the untouched original is backed up to `.picasaoriginals` before saving).
 
-Aufbau der Oberfläche: [docs/UI-LAYOUT.md](docs/UI-LAYOUT.md).
+UI structure: [docs/UI-LAYOUT.md](docs/UI-LAYOUT.md).
 
-## Starten & Bauen
+## Run & build
 
 ```powershell
 cd src-tauri
 cargo run --release --offline
 ```
 
-Download: [Releases](https://github.com/brauchlik/picauri/releases) — `picauri.exe` direkt starten (Windows 10/11).
+Download: [Releases](https://github.com/brauchlik/picauri/releases) — run `picauri.exe` directly (Windows 10/11).
 
-## Daten
+## Data
 
-Index und Thumbnails liegen in `%LOCALAPPDATA%\ch.gaston.picauri` (oder im in den Einstellungen gewählten Ordner). Daten aus Photauri werden beim ersten Start automatisch übernommen.
+The index and thumbnails live in `%LOCALAPPDATA%\ch.gaston.picauri` (or the folder chosen in Settings). Data from Photauri is migrated automatically on first start.
