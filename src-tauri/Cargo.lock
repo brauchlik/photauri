@@ -2415,8 +2415,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "photauri"
-version = "0.2.3"
+name = "picauri"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "image",

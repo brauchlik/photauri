@@ -1,5 +1,6 @@
 mod db;
 mod indexer;
+mod picasa;
 
 use db::{PhotoFilter, PhotoItem, SidebarTree};
 use std::fs;
@@ -19,27 +20,48 @@ struct AppState {
 }
 
 fn pointer_file_path(default_dir: &Path) -> PathBuf {
-    default_dir.with_file_name("ch.gaston.photauri.datadir")
+    default_dir.with_file_name("ch.gaston.picauri.datadir")
+}
+
+// The WebView profile already occupies default_dir at this point, so move the data files, not the directory.
+fn move_library_data(from: &Path, to: &Path) -> bool {
+    if fs::create_dir_all(to).is_err() {
+        return false;
+    }
+    let moved_db = fs::rename(from.join("library.db"), to.join("library.db")).is_ok();
+    if moved_db {
+        for name in ["library.db-wal", "library.db-shm", "thumbs"] {
+            let _ = fs::rename(from.join(name), to.join(name));
+        }
+    }
+    moved_db
 }
 
 fn resolve_data_dir(default_dir: &Path) -> PathBuf {
-    if let Ok(env_dir) = std::env::var("PHOTAURI_DATA_DIR") {
+    if let Ok(env_dir) = std::env::var("PICAURI_DATA_DIR").or_else(|_| std::env::var("PHOTAURI_DATA_DIR")) {
         let p = PathBuf::from(env_dir.trim());
         if !env_dir.trim().is_empty() {
             return p;
         }
     }
     let ptr = pointer_file_path(default_dir);
+    let legacy_ptr = default_dir.with_file_name("ch.gaston.photauri.datadir");
+    if !ptr.exists() && legacy_ptr.exists() {
+        let _ = fs::rename(&legacy_ptr, &ptr);
+    }
     if let Ok(raw) = fs::read_to_string(&ptr) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    // One-time seamless migration from ch.gaston.fotokiste -> ch.gaston.photauri
-    let legacy_dir = default_dir.with_file_name("ch.gaston.fotokiste");
-    if !default_dir.join("library.db").exists() && legacy_dir.join("library.db").exists() {
-        let _ = fs::rename(&legacy_dir, default_dir);
+    if !default_dir.join("library.db").exists() {
+        for legacy in ["ch.gaston.photauri", "ch.gaston.fotokiste"] {
+            let legacy_dir = default_dir.with_file_name(legacy);
+            if legacy_dir.join("library.db").exists() && move_library_data(&legacy_dir, default_dir) {
+                break;
+            }
+        }
     }
     default_dir.to_path_buf()
 }
@@ -55,7 +77,7 @@ fn spawn_scan(app: AppHandle, db_path: PathBuf, thumbs_dir: PathBuf, scanning: A
 }
 
 #[tauri::command]
-fn pick_and_scan_folder(app: AppHandle, state: State<AppState>) -> Result<Option<String>, String> {
+fn pick_and_scan_folder(app: AppHandle, state: State<AppState>, scan_mode: Option<String>) -> Result<Option<String>, String> {
     let db_path = state.db_path.clone();
     let thumbs_dir = state.thumbs_dir.clone();
     let scanning = state.scanning.clone();
@@ -73,6 +95,9 @@ fn pick_and_scan_folder(app: AppHandle, state: State<AppState>) -> Result<Option
         let path_str = file_path.to_string();
         if let Ok(conn) = db::init_db(&db_path) {
             if let Ok(root_id) = db::add_or_get_root(&conn, &path_str) {
+                if let Some(mode) = scan_mode.as_deref() {
+                    let _ = db::set_root_scan_mode(&conn, root_id, mode);
+                }
                 if let Ok(settings) = db::get_app_settings(&conn) {
                     if settings.main_root_id.is_none() {
                         let _ = db::set_setting(&conn, "main_root_id", &root_id.to_string());
@@ -466,7 +491,7 @@ async fn save_photo_edits(
         }
 
         let (w, h) = rgb.dimensions();
-        let tmp_path = parent.join(format!(".photauri_tmp_{}.jpg", photo_id));
+        let tmp_path = parent.join(format!(".picauri_tmp_{}.jpg", photo_id));
         {
             let out_file = fs::File::create(&tmp_path).map_err(|e| format!("Write failed: {e}"))?;
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(out_file, 92);
@@ -645,6 +670,99 @@ fn silent_curl_command() -> std::process::Command {
     cmd
 }
 
+#[derive(serde::Serialize, Clone)]
+struct PicasaImportDone {
+    report: Option<picasa::PicasaImportReport>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+async fn picasa_pick_and_discover(app: AppHandle, state: State<'_, AppState>) -> Result<Option<picasa::PicasaDiscovery>, String> {
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Select Picasa database folder (Picasa2 or db3)");
+    if let Some(win) = app.get_webview_window("main") {
+        builder = builder.set_parent(&win);
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local_app).join("Google").join("Picasa2");
+        if candidate.is_dir() {
+            builder = builder.set_directory(candidate);
+        }
+    }
+    let Some(chosen) = builder.blocking_pick_folder() else {
+        return Ok(None);
+    };
+    let chosen_path = PathBuf::from(chosen.to_string());
+    let db_path = state.db_path.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&db_path).map_err(|e| e.to_string())?;
+        let roots: Vec<String> = db::get_roots(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        picasa::discover_folders(&chosen_path, &roots).map(Some)
+    })
+    .await
+    .map_err(|e| format!("Picasa scan failed: {e}"))?
+}
+
+#[tauri::command]
+fn picasa_run_import(
+    app: AppHandle,
+    state: State<AppState>,
+    picasa_dir: String,
+    folders: Vec<String>,
+    scan_mode: String,
+) -> Result<(), String> {
+    let db_path = state.db_path.clone();
+    let thumbs_dir = state.thumbs_dir.clone();
+    let scanning = state.scanning.clone();
+    let has_folders = !folders.is_empty();
+    if has_folders && scanning.swap(true, Ordering::SeqCst) {
+        return Err("A scan is already running. Try again when it has finished.".into());
+    }
+
+    std::thread::spawn(move || {
+        let run = || -> Result<picasa::PicasaImportReport, String> {
+            let mut to_scan: Vec<(i64, String)> = Vec::new();
+            {
+                let conn = db::init_db(&db_path).map_err(|e| e.to_string())?;
+                let settings = db::get_app_settings(&conn).map_err(|e| e.to_string())?;
+                let mut main_missing = settings.main_root_id.is_none();
+                for folder in &folders {
+                    let root_id = db::add_or_get_root(&conn, folder).map_err(|e| e.to_string())?;
+                    let _ = db::set_root_scan_mode(&conn, root_id, &scan_mode);
+                    if main_missing {
+                        let _ = db::set_setting(&conn, "main_root_id", &root_id.to_string());
+                        main_missing = false;
+                    }
+                    to_scan.push((root_id, folder.clone()));
+                }
+            }
+            for (root_id, path) in &to_scan {
+                let _ = indexer::scan_root(&app, &db_path, &thumbs_dir, *root_id, path);
+            }
+            let mut conn = db::init_db(&db_path).map_err(|e| e.to_string())?;
+            picasa::import_picasa_db(&mut conn, Path::new(&picasa_dir))
+        };
+        let outcome = run();
+        if has_folders {
+            scanning.store(false, Ordering::SeqCst);
+        }
+        let payload = match outcome {
+            Ok(report) => PicasaImportDone { report: Some(report), error: None },
+            Err(error) => PicasaImportDone { report: None, error: Some(error) },
+        };
+        let _ = app.emit("picasa-import-done", payload);
+    });
+    Ok(())
+}
+
 #[tauri::command]
 async fn check_for_update() -> Result<UpdateInfo, String> {
     tauri::async_runtime::spawn_blocking(|| {
@@ -653,12 +771,12 @@ async fn check_for_update() -> Result<UpdateInfo, String> {
             .args([
                 "-fsSL",
                 "-A",
-                "Photauri-Updater",
+                "Picauri-Updater",
                 "--connect-timeout",
                 "5",
                 "--max-time",
                 "12",
-                "https://api.github.com/repos/brauchlik/photauri/releases/latest",
+                "https://api.github.com/repos/brauchlik/picauri/releases/latest",
             ])
             .output()
             .map_err(|e| format!("Update check failed: {e}"))?;
@@ -678,7 +796,7 @@ async fn check_for_update() -> Result<UpdateInfo, String> {
         let latest = tag_name.trim_start_matches(['v', 'V']).to_string();
         let release_url = json["html_url"]
             .as_str()
-            .unwrap_or("https://github.com/brauchlik/photauri/releases")
+            .unwrap_or("https://github.com/brauchlik/picauri/releases")
             .to_string();
         let notes = json["body"].as_str().unwrap_or("").trim().to_string();
 
@@ -687,7 +805,7 @@ async fn check_for_update() -> Result<UpdateInfo, String> {
             .and_then(|arr| {
                 arr.iter().find_map(|a| {
                     let name = a["name"].as_str()?;
-                    if name.eq_ignore_ascii_case("photauri.exe") {
+                    if name.eq_ignore_ascii_case("picauri.exe") {
                         a["browser_download_url"].as_str().map(|s| s.to_string())
                     } else {
                         None
@@ -719,7 +837,7 @@ async fn check_for_update() -> Result<UpdateInfo, String> {
 
 #[tauri::command]
 async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
-    let allowed = download_url.starts_with("https://github.com/brauchlik/photauri/")
+    let allowed = download_url.starts_with("https://github.com/brauchlik/picauri/")
         || download_url.starts_with("https://objects.githubusercontent.com/");
     if !allowed {
         return Err("Refusing update from unexpected host.".into());
@@ -735,7 +853,7 @@ async fn install_update(app: AppHandle, download_url: String) -> Result<(), Stri
             .args([
                 "-fSL",
                 "-A",
-                "Photauri-Updater",
+                "Picauri-Updater",
                 "--connect-timeout",
                 "10",
                 "--max-time",
@@ -930,6 +1048,8 @@ pub fn run() {
             add_photos_to_album,
             remove_photos_from_album,
             get_photo_properties,
+            picasa_pick_and_discover,
+            picasa_run_import,
             check_for_update,
             install_update,
             reveal_in_explorer

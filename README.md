@@ -1,5 +1,5 @@
-<img src="assets/icon-photauri.svg" width="64" height="64" alt="Photauri">
+<img src="assets/icon-picauri.svg" width="64" height="64" alt="Picauri">
 
-# Photauri
+# Picauri
 
 Schlichter, schneller lokaler Foto-Browser mit Rust + Tauri.

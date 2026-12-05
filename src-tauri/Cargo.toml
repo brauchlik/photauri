@@ -1,12 +1,12 @@
 [package]
-name = "photauri"
-version = "0.2.3"
+name = "picauri"
+version = "0.3.0"
 description = "Schlichter lokaler Foto-Browser"
 authors = ["Kurt & Gaston"]
 edition = "2021"
 
 [lib]
-name = "photauri_lib"
+name = "picauri_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

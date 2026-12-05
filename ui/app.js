@@ -13,6 +13,21 @@
     "July", "August", "September", "October", "November", "December"
   ];
 
+  function loadViewOpts() {
+    try {
+      return JSON.parse(localStorage.getItem("picauri.viewOpts") || "{}") || {};
+    } catch {
+      return {};
+    }
+  }
+  function legacyGroupByDay() {
+    try {
+      return localStorage.getItem("fotokiste.groupByDay") === "1";
+    } catch {
+      return false;
+    }
+  }
+
   const state = {
     filter: {
       year: null,
@@ -42,9 +57,7 @@
     didAutoExpandYear: false,
     didAutoExpandFolders: false,
     collapsedSections: new Set(JSON.parse(localStorage.getItem("fotokiste.collapsedSections") || "[]")),
-    stickyFav: false,
-    groupByDay: localStorage.getItem("fotokiste.groupByDay") === "1",
-    folderViewMode: localStorage.getItem("fotokiste.folderViewMode") || "photos",
+    viewOpts: loadViewOpts(),
     lightboxIndex: -1,
     slideshowTimer: null,
     pipetteMode: false,
@@ -87,31 +100,125 @@
   el("btn-sort").onclick = () => {
     state.filter.sort_asc = !state.filter.sort_asc;
     updateSortButton();
-
-  function updateGroupDayButton() {
-    el("btn-group-day").classList.toggle("active", state.groupByDay);
-  }
-  el("btn-group-day").onclick = () => {
-    state.groupByDay = !state.groupByDay;
-    localStorage.setItem("fotokiste.groupByDay", state.groupByDay ? "1" : "0");
-    updateGroupDayButton();
-    renderGrid();
-  };
-  updateGroupDayButton();
     loadPhotos();
   };
   updateSortButton();
 
-  function updateGroupDayButton() {
-    el("btn-group-day").classList.toggle("active", state.groupByDay);
+  // Per-collection view options (bottom bar)
+  const OPTION_DEFAULTS = {
+    groupByDay: legacyGroupByDay(),
+    favOnly: false,
+    includeSub: false,
+    subCards: true,
+    monthCards: true,
+  };
+  const CAPS = {
+    all: ["groupByDay", "favOnly"],
+    favorites: ["groupByDay"],
+    album: ["groupByDay", "favOnly"],
+    tag: ["groupByDay", "favOnly"],
+    search: ["groupByDay", "favOnly"],
+    hidden: ["groupByDay"],
+    month: ["groupByDay", "favOnly"],
+    year: ["groupByDay", "favOnly", "monthCards"],
+    folder: ["groupByDay", "favOnly", "includeSub", "subCards"],
+    albums: [],
+    folders: [],
+  };
+  const MENU_ITEMS = {
+    subCards: "Show sub-folders as cards",
+    includeSub: "Include images of sub-folders",
+    monthCards: "Show months as cards",
+  };
+
+  function collectionType() {
+    const f = state.filter;
+    if ((f.search || "").trim()) return "search";
+    if (state.activeKey === "albums-overview") return "albums";
+    if (state.activeKey === "folders-overview") return "folders";
+    if (f.hidden_only) return "hidden";
+    if (f.album_id != null) return "album";
+    if (f.tag) return "tag";
+    if (f.folder_rel) return "folder";
+    if (f.year != null && f.month != null) return "month";
+    if (f.year != null) return "year";
+    if (state.activeKey === "favs") return "favorites";
+    return "all";
   }
+  const supports = (opt, type = collectionType()) => (CAPS[type] || []).includes(opt);
+  function viewOpt(opt, type = collectionType()) {
+    if (!supports(opt, type)) return false;
+    return state.viewOpts[type]?.[opt] ?? OPTION_DEFAULTS[opt];
+  }
+  function setViewOpt(opt, value, type = collectionType()) {
+    state.viewOpts[type] = { ...state.viewOpts[type], [opt]: value };
+    try {
+      localStorage.setItem("picauri.viewOpts", JSON.stringify(state.viewOpts));
+    } catch {}
+  }
+  const favOnlyActive = () => viewOpt("favOnly");
+
+  function closeViewMenu() {
+    el("view-menu").classList.add("hidden");
+    el("btn-view-menu").classList.remove("active");
+  }
+
+  function renderViewMenu() {
+    const menu = el("view-menu");
+    menu.innerHTML = "";
+    for (const opt of Object.keys(MENU_ITEMS)) {
+      if (!supports(opt)) continue;
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "ctx-item";
+      const on = viewOpt(opt);
+      item.innerHTML = `<span>${on ? "✓" : "&nbsp;&nbsp;"} ${MENU_ITEMS[opt]}</span>`;
+      item.onclick = () => {
+        setViewOpt(opt, !on);
+        renderViewMenu();
+        syncViewBar();
+        loadPhotos();
+      };
+      menu.appendChild(item);
+    }
+  }
+
+  function syncViewBar() {
+    const show = (id, visible) => el(id).classList.toggle("hidden", !visible);
+    const hasMenu = Object.keys(MENU_ITEMS).some((o) => supports(o));
+    show("btn-fav-filter", supports("favOnly"));
+    show("btn-group-day", supports("groupByDay"));
+    show("btn-view-menu", hasMenu);
+    el("btn-fav-filter").classList.toggle("active", favOnlyActive());
+    el("btn-group-day").classList.toggle("active", viewOpt("groupByDay"));
+    if (!hasMenu) closeViewMenu();
+    else if (!el("view-menu").classList.contains("hidden")) renderViewMenu();
+  }
+
+  el("btn-fav-filter").onclick = () => {
+    setViewOpt("favOnly", !favOnlyActive());
+    syncViewBar();
+    loadPhotos();
+  };
   el("btn-group-day").onclick = () => {
-    state.groupByDay = !state.groupByDay;
-    localStorage.setItem("fotokiste.groupByDay", state.groupByDay ? "1" : "0");
-    updateGroupDayButton();
+    setViewOpt("groupByDay", !viewOpt("groupByDay"));
+    syncViewBar();
     renderGrid();
   };
-  updateGroupDayButton();
+  el("btn-view-menu").onclick = (e) => {
+    e.stopPropagation();
+    const menu = el("view-menu");
+    if (menu.classList.contains("hidden")) {
+      renderViewMenu();
+      menu.classList.remove("hidden");
+      el("btn-view-menu").classList.add("active");
+    } else {
+      closeViewMenu();
+    }
+  };
+  window.addEventListener("click", (e) => {
+    if (!el("view-menu").contains(e.target)) closeViewMenu();
+  });
 
   // SVG White-Balance Filter Helpers
   function hasWbOffset(r, g, b) {
@@ -573,24 +680,6 @@
     );
   };
 
-  function updateViewModeButtons() {
-    el("mode-photos").classList.toggle("active", state.folderViewMode === "photos");
-    el("mode-folders").classList.toggle("active", state.folderViewMode === "folders");
-  }
-  updateViewModeButtons();
-  el("mode-photos").onclick = () => {
-    state.folderViewMode = "photos";
-    localStorage.setItem("fotokiste.folderViewMode", "photos");
-    updateViewModeButtons();
-    loadPhotos();
-  };
-  el("mode-folders").onclick = () => {
-    state.folderViewMode = "folders";
-    localStorage.setItem("fotokiste.folderViewMode", "folders");
-    updateViewModeButtons();
-    loadPhotos();
-  };
-
   el("album-new-input").addEventListener("keydown", async (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -686,7 +775,7 @@
       renderLightboxFav(photo);
     }
     await refreshSidebar();
-    if (state.activeKey === "favs" || state.stickyFav) {
+    if (state.activeKey === "favs" || favOnlyActive()) {
       if (!photo.is_favorite) {
         await loadPhotos();
       }
@@ -847,27 +936,25 @@
   }
 
   function getSubcollectionsForView() {
-    const searching = Boolean((state.filter.search || "").trim());
-    if (state.activeKey === "albums-overview") {
-      return { kind: "albums", items: state.albums, showToggle: false };
+    const type = collectionType();
+    if (type === "albums") {
+      return { kind: "albums", items: state.albums };
     }
-    if (searching || state.filter.hidden_only || state.stickyFav) {
-      return null;
+    if (type === "folders") {
+      return { kind: "folders", items: sortedFolderChildren(state.folderTree), parentFolder: "" };
     }
-    if (state.activeKey === "folders-overview") {
-      return { kind: "folders", items: sortedFolderChildren(state.folderTree), showToggle: true, parentFolder: "" };
-    }
-    if (state.filter.folder_rel) {
+    if (favOnlyActive()) return null;
+    if (type === "folder" && viewOpt("subCards")) {
       const node = findFolderNode(state.filter.folder_rel);
       const children = sortedFolderChildren(node);
       if (children.length > 0) {
-        return { kind: "folders", items: children, showToggle: true, parentFolder: node.fullPath };
+        return { kind: "folders", items: children, parentFolder: node.fullPath };
       }
     }
-    if (state.filter.year != null && state.filter.month == null) {
+    if (type === "year" && viewOpt("monthCards")) {
       const y = state.years.find((yr) => yr.year === state.filter.year);
       if (y?.months?.length > 0) {
-        return { kind: "months", items: y.months, year: y.year, showToggle: true };
+        return { kind: "months", items: y.months, year: y.year };
       }
     }
     return null;
@@ -1065,7 +1152,8 @@
     }
     empty.classList.add("hidden");
 
-    const dayBuckets = state.groupByDay ? new Map() : null;
+    const groupByDay = viewOpt("groupByDay");
+    const dayBuckets = groupByDay ? new Map() : null;
     if (dayBuckets) {
       for (const p of photos) {
         const dk = (p.taken_at || "").slice(0, 10) || "Unknown";
@@ -1090,7 +1178,7 @@
       while (cursor < photos.length && rendered < limit) {
         const idx = cursor++;
         const p = photos[idx];
-        if (state.groupByDay) {
+        if (groupByDay) {
           const dk = (p.taken_at || "").slice(0, 10) || "Unknown";
           if (dk !== lastDay) {
             lastDay = dk;
@@ -1144,13 +1232,21 @@
     updateSelectionUI();
   }
 
+  function photosQueryFilter() {
+    return {
+      ...state.filter,
+      favorites_only: Boolean(state.filter.favorites_only || favOnlyActive()),
+      direct_only: collectionType() === "folder" && !viewOpt("includeSub"),
+    };
+  }
+
   let loadReqSeq = 0;
   async function loadPhotos() {
     const reqId = ++loadReqSeq;
+    syncViewBar();
     const sub = getSubcollectionsForView();
-    el("view-mode-seg").classList.toggle("hidden", !sub?.showToggle);
 
-    if (sub && (sub.kind === "albums" || state.folderViewMode === "folders")) {
+    if (sub) {
       const colCount = renderCollectionGrid(sub);
       const countLabel =
         sub.kind === "albums"
@@ -1163,9 +1259,9 @@
       if (sub.kind === "folders" && sub.parentFolder) {
         setGridLoading(true);
         try {
-          const allInSubtree = await invoke("get_photos", { filter: { ...state.filter, favorites_only: false } });
+          const photos = await invoke("get_photos", { filter: photosQueryFilter() });
           if (reqId !== loadReqSeq) return;
-          state.photos = allInSubtree.filter((p) => p.folder_rel === sub.parentFolder);
+          state.photos = photos;
           renderGrid({ collectionMode: true, collectionCount: colCount });
         } finally {
           if (reqId === loadReqSeq) setGridLoading(false);
@@ -1181,11 +1277,7 @@
     el("collection-grid").innerHTML = "";
     setGridLoading(true);
     try {
-      const queryFilter = {
-        ...state.filter,
-        favorites_only: Boolean(state.filter.favorites_only || state.stickyFav),
-      };
-      const photos = await invoke("get_photos", { filter: queryFilter });
+      const photos = await invoke("get_photos", { filter: photosQueryFilter() });
       if (reqId !== loadReqSeq) return;
       state.photos = photos;
       const validIds = new Set(photos.map((p) => p.id));
@@ -1701,15 +1793,7 @@
   };
 
   // Navigation & Actions
-  el("btn-fav-filter").onclick = () => {
-    state.stickyFav = !state.stickyFav;
-    el("btn-fav-filter").classList.toggle("btn-fav-active", state.stickyFav);
-    loadPhotos();
-  };
-
   el("nav-all").onclick = () => {
-    state.stickyFav = false;
-    el("btn-fav-filter").classList.remove("btn-fav-active");
     selectFilter("all", { year: null, month: null, folder_rel: null, favorites_only: false, tag: null, album_id: null }, "All Photos");
   };
   el("nav-favs").onclick = () => {
@@ -1719,17 +1803,52 @@
     selectFilter("hidden", { year: null, month: null, folder_rel: null, favorites_only: false, hidden_only: true, tag: null, album_id: null }, "Hidden");
   };
 
-  const triggerPick = async () => {
+  const triggerPick = async (scanMode = null) => {
     try {
-      await invoke("pick_and_scan_folder");
+      await invoke("pick_and_scan_folder", { scanMode });
     } catch (err) {
       el("progress-wrap").classList.remove("hidden");
       el("progress-fill").style.width = "0%";
       el("progress-text").textContent = `Error: ${err?.message || err}`;
     }
   };
-  el("btn-add-folder").onclick = triggerPick;
-  el("btn-empty-pick").onclick = triggerPick;
+  el("btn-empty-pick").onclick = () => triggerPick();
+
+  // Add content dialog
+  let addScanMode = "always";
+  function openAddModal() {
+    const hasMain = !!state.settings?.main_root_id;
+    el("add-import-go").disabled = !hasMain;
+    el("add-import-hint").textContent = hasMain ? "" : "Set a main library folder in Settings first.";
+    el("fm-picasa-status").textContent = "";
+    el("add-modal").classList.remove("hidden");
+  }
+  function closeAddModal() {
+    el("add-modal").classList.add("hidden");
+  }
+  el("btn-add-folder").onclick = openAddModal;
+  el("add-close-x").onclick = closeAddModal;
+  el("add-modal").addEventListener("click", (e) => {
+    if (e.target === el("add-modal")) closeAddModal();
+  });
+  el("add-scan-seg").addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    addScanMode = btn.dataset.mode;
+    for (const b of el("add-scan-seg").children) b.classList.toggle("active", b === btn);
+  });
+  el("add-folder-go").onclick = async () => {
+    closeAddModal();
+    await triggerPick(addScanMode);
+  };
+  el("add-import-go").onclick = async () => {
+    try {
+      await invoke("import_from_folder");
+      closeAddModal();
+    } catch (err) {
+      el("add-import-hint").textContent = String(err?.message || err);
+    }
+  };
   el("btn-rescan").onclick = async () => {
     closeFolderManager();
     await invoke("rescan_all");
@@ -1740,7 +1859,6 @@
     const list = el("fm-list");
     list.innerHTML = "";
     el("fm-import-pattern").value = state.settings?.import_pattern || "{yyyy}/{yyyy}-{MM}";
-    el("fm-import").disabled = !state.settings?.main_root_id;
 
     if (!state.roots.length) {
       const empty = document.createElement("div");
@@ -1817,7 +1935,7 @@
 
       const delBtn = document.createElement("button");
       delBtn.className = "btn btn-sm";
-      delBtn.title = "Remove folder from Photauri (original files stay untouched)";
+      delBtn.title = "Remove folder from Picauri (original files stay untouched)";
       delBtn.textContent = "×";
       delBtn.onclick = async () => {
         await invoke("remove_root", { rootId: r.id });
@@ -1838,6 +1956,7 @@
 
   async function openFolderManager() {
     el("fm-pattern-status").textContent = "";
+    el("fm-picasa-status").textContent = "";
     renderFolderManager();
     const dd = await invoke("get_data_dir").catch(() => "");
     el("fm-datadir-path").textContent = dd;
@@ -1852,17 +1971,9 @@
   el("btn-folders").onclick = openFolderManager;
   el("fm-close").onclick = closeFolderManager;
   el("fm-close-x").onclick = closeFolderManager;
-  el("fm-add").onclick = async () => {
+  el("fm-add").onclick = () => {
     closeFolderManager();
-    await triggerPick();
-  };
-  el("fm-import").onclick = async () => {
-    try {
-      await invoke("import_from_folder");
-      closeFolderManager();
-    } catch (err) {
-      el("fm-pattern-status").textContent = String(err?.message || err);
-    }
+    openAddModal();
   };
   el("fm-import-pattern").addEventListener("change", async (e) => {
     const saved = await invoke("set_import_pattern", { pattern: e.target.value }).catch(() => null);
@@ -1883,6 +1994,100 @@
     await invoke("reset_data_dir").catch(() => {});
     el("fm-datadir-path").textContent = "Default (active on next start)";
   };
+  let picasaDiscovery = null;
+  let picasaScanMode = "always";
+  const picasaStatus = (msg) => { el("fm-picasa-status").textContent = msg; };
+
+  function renderPicasaPanel(d) {
+    const list = el("picasa-folder-list");
+    list.innerHTML = "";
+    for (const f of d.folders) {
+      const row = document.createElement("label");
+      row.className = "picasa-folder-row";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = true;
+      cb.dataset.path = f.path;
+      const name = document.createElement("span");
+      name.className = "picasa-folder-path";
+      name.textContent = f.path;
+      name.title = f.path;
+      const n = document.createElement("span");
+      n.className = "fm-datadir-sub";
+      n.textContent = `${f.photos.toLocaleString()} photos`;
+      row.append(cb, name, n);
+      list.appendChild(row);
+    }
+    const parts = [`${d.entries.toLocaleString()} images in the Picasa database.`];
+    if (d.already_indexed) parts.push(`${d.already_indexed.toLocaleString()} are in folders already in the library.`);
+    if (d.unavailable) parts.push(`${d.unavailable.toLocaleString()} are in folders not found on this computer.`);
+    parts.push(d.folders.length ? "Folders found:" : "No new folders found.");
+    el("picasa-summary").textContent = parts.join(" ");
+    el("picasa-go").disabled = !d.folders.length;
+    el("picasa-panel").classList.remove("hidden");
+  }
+
+  async function runPicasaImport(folders) {
+    el("picasa-panel").classList.add("hidden");
+    el("fm-picasa-import").disabled = true;
+    picasaStatus(folders.length ? "Scanning folders, then importing metadata..." : "Importing metadata...");
+    try {
+      await invoke("picasa_run_import", {
+        picasaDir: picasaDiscovery.picasa_dir,
+        folders,
+        scanMode: picasaScanMode,
+      });
+    } catch (err) {
+      picasaStatus(String(err?.message || err));
+      el("fm-picasa-import").disabled = false;
+    }
+  }
+
+  el("fm-picasa-import").onclick = async () => {
+    const btn = el("fm-picasa-import");
+    btn.disabled = true;
+    picasaStatus("Reading Picasa database...");
+    el("picasa-panel").classList.add("hidden");
+    try {
+      picasaDiscovery = await invoke("picasa_pick_and_discover");
+      if (!picasaDiscovery) {
+        picasaStatus("");
+        return;
+      }
+      picasaStatus("");
+      if (picasaDiscovery.folders.length) {
+        renderPicasaPanel(picasaDiscovery);
+      } else {
+        await runPicasaImport([]);
+        return;
+      }
+    } catch (err) {
+      picasaStatus(String(err?.message || err));
+    }
+    btn.disabled = false;
+  };
+  el("picasa-scan-seg").addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    picasaScanMode = btn.dataset.mode;
+    for (const b of el("picasa-scan-seg").children) b.classList.toggle("active", b === btn);
+  });
+  el("picasa-meta-only").onclick = () => runPicasaImport([]);
+  el("picasa-go").onclick = () => {
+    const picked = [...el("picasa-folder-list").querySelectorAll("input:checked")].map((cb) => cb.dataset.path);
+    runPicasaImport(picked);
+  };
+  listen("picasa-import-done", async (event) => {
+    el("fm-picasa-import").disabled = false;
+    const { report: rep, error } = event.payload || {};
+    if (error) {
+      picasaStatus(error);
+      return;
+    }
+    picasaStatus(`Imported ${rep.albums_imported} albums (${rep.album_links_added} photos), ${rep.favorites_added} ★, ${rep.captions_added} captions, ${rep.tags_added} tags`);
+    await refreshSidebar();
+    await loadPhotos();
+  });
   el("folder-modal").addEventListener("click", (e) => {
     if (e.target === el("folder-modal")) closeFolderManager();
   });
@@ -2008,10 +2213,10 @@
       if (info.has_update && info.download_url) {
         fmStatus.textContent = `v${info.latest_version} available (current: v${info.current_version})`;
         fmInstall.classList.remove("hidden");
-        const dismissed = sessionStorage.getItem("photauri.dismissedUpdate");
+        const dismissed = sessionStorage.getItem("picauri.dismissedUpdate");
         if (dismissed !== info.latest_version) {
           el("update-banner-text").textContent =
-            `Photauri v${info.latest_version} is available (installed: v${info.current_version}).`;
+            `Picauri v${info.latest_version} is available (installed: v${info.current_version}).`;
           el("update-banner").classList.remove("hidden");
         }
       } else {
@@ -2051,7 +2256,7 @@
     triggerInstallUpdate(el("btn-update-install"), el("update-banner-text"));
   el("btn-update-later").onclick = () => {
     if (availableUpdate?.latest_version) {
-      sessionStorage.setItem("photauri.dismissedUpdate", availableUpdate.latest_version);
+      sessionStorage.setItem("picauri.dismissedUpdate", availableUpdate.latest_version);
     }
     el("update-banner").classList.add("hidden");
   };
@@ -2132,6 +2337,14 @@
 
     if (lbHidden) {
       if (!inInput && e.key === "Escape") {
+        if (!el("view-menu").classList.contains("hidden")) {
+          closeViewMenu();
+          return;
+        }
+        if (!el("add-modal").classList.contains("hidden")) {
+          closeAddModal();
+          return;
+        }
         if (!el("album-modal").classList.contains("hidden")) {
           closeAlbumModal();
           return;

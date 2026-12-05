@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Photauri</title>
+  <title>Picauri</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -15,8 +15,8 @@
   <div class="app-shell">
     <header class="topbar" data-tauri-drag-region>
       <div class="topbar-left" data-tauri-drag-region>
-        <span class="brand" data-tauri-drag-region>Photauri</span>
-        <button id="btn-add-folder" class="btn btn-primary">+ Folder</button>
+        <span class="brand" data-tauri-drag-region>Picauri</span>
+        <button id="btn-add-folder" class="btn btn-primary btn-plus" title="Add content" aria-label="Add content">+</button>
         <button id="btn-folders" class="btn btn-icon" title="Settings &amp; Folder Manager" aria-label="Settings">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3"/>
@@ -26,8 +26,6 @@
       </div>
       <div class="topbar-right" data-tauri-drag-region>
         <input id="search-input" type="search" class="search" placeholder="Search (name, caption, folder, tag, date)..." />
-        <button id="btn-fav-filter" class="btn btn-icon" title="Show favorites only in current view" aria-label="Favorites only">★</button>
-        <button id="btn-slideshow" class="btn" disabled>▶ Slideshow</button>
         <div id="win-controls" class="win-controls">
           <button id="win-min" class="win-btn" title="Minimize" aria-label="Minimize">─</button>
           <button id="win-max" class="win-btn" title="Maximize" aria-label="Maximize">□</button>
@@ -108,10 +106,6 @@
             <span id="view-spinner" class="spinner hidden" aria-hidden="true"></span>
           </div>
           <div class="view-header-right">
-            <div id="view-mode-seg" class="seg-group hidden">
-              <button id="mode-photos" class="seg-btn active" type="button" title="Show all photos in one gallery">Photos</button>
-              <button id="mode-folders" class="seg-btn" type="button" title="Show subfolders / months as cover cards">Folders</button>
-            </div>
             <span id="view-count" class="view-count">0 photos</span>
           </div>
         </div>
@@ -141,7 +135,13 @@
         <button id="btn-clear-sel" class="status-btn hidden" title="Clear selection (Esc)">Clear selection</button>
       </div>
       <div class="status-controls">
+        <button id="btn-slideshow" class="status-btn" title="Play a slideshow of this view" disabled>▶ Slideshow</button>
+        <button id="btn-fav-filter" class="status-btn" title="Show favorites only">★ Favorites</button>
         <button id="btn-group-day" class="status-btn" title="Group gallery photos by day">Group by day</button>
+        <div class="dropup">
+          <button id="btn-view-menu" class="status-btn hidden" title="More view options">View ▾</button>
+          <div id="view-menu" class="ctx-menu dropup-menu hidden" role="menu"></div>
+        </div>
         <button id="btn-sort" class="status-btn" title="Toggle sort order">↓ Newest</button>
         <label class="thumb-slider-wrap" for="thumb-size">
           <span>Size</span>
@@ -197,11 +197,66 @@
       </div>
       <div class="modal-foot">
         <div class="fm-actions">
-          <button id="fm-add" class="btn btn-primary">+ Folder</button>
-          <button id="fm-import" class="btn" title="Scan a phone/SD folder and copy new photos into your Main Photo Library">Import to Library...</button>
+          <button id="fm-add" class="btn btn-primary" title="Add content">+ Add...</button>
           <button id="btn-rescan" class="btn">Rescan all</button>
         </div>
         <button id="fm-close" class="btn">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Content Modal -->
+  <div id="add-modal" class="modal-backdrop hidden">
+    <div class="modal-card add-modal-card">
+      <div class="modal-head">
+        <span>Add content</span>
+        <button id="add-close-x" class="lb-editor-close" title="Close">✕</button>
+      </div>
+      <div class="add-body">
+        <section class="add-option">
+          <div class="add-option-title">Add a folder to the library</div>
+          <div class="add-option-desc">The folder stays where it is and is only read. It is scanned now and shown as a folder collection.</div>
+          <div class="add-option-row">
+            <div id="add-scan-seg" class="seg-group">
+              <button class="seg-btn active" type="button" data-mode="always" title="Rescan at every start and on Rescan">Scan always</button>
+              <button class="seg-btn" type="button" data-mode="once" title="Scan once; only resumes if interrupted">Scan once</button>
+            </div>
+            <button id="add-folder-go" class="btn btn-primary">Choose folder...</button>
+          </div>
+        </section>
+        <section class="add-option">
+          <div class="add-option-title">Import photos into the main library</div>
+          <div class="add-option-desc">Copies new photos from a folder (phone, SD card) into your main photo library. Duplicates are skipped.</div>
+          <div class="add-option-row">
+            <span id="add-import-hint" class="fm-datadir-sub"></span>
+            <button id="add-import-go" class="btn btn-primary">Choose folder to import...</button>
+          </div>
+        </section>
+        <details class="add-more">
+          <summary>More options</summary>
+          <section class="add-option">
+            <div class="add-option-title">Import metadata from Picasa 3 database</div>
+            <div class="add-option-desc">One-time import of albums, favorites (stars), captions and tags from a Picasa2 / db3 folder. Photo folders found in the database can be added to the library first.</div>
+            <div class="add-option-row">
+              <span id="fm-picasa-status" class="fm-datadir-sub"></span>
+              <button id="fm-picasa-import" class="btn btn-sm">Import Picasa DB...</button>
+            </div>
+            <div id="picasa-panel" class="picasa-panel hidden">
+              <div id="picasa-summary" class="add-option-desc"></div>
+              <div id="picasa-folder-list" class="picasa-folder-list"></div>
+              <div class="add-option-row">
+                <div id="picasa-scan-seg" class="seg-group">
+                  <button class="seg-btn active" type="button" data-mode="always">Scan always</button>
+                  <button class="seg-btn" type="button" data-mode="once">Scan once</button>
+                </div>
+                <div class="fm-actions">
+                  <button id="picasa-meta-only" class="btn btn-sm">Metadata only</button>
+                  <button id="picasa-go" class="btn btn-sm btn-primary">Add selected &amp; import</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </details>
       </div>
     </div>
   </div>

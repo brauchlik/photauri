@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Photauri",
-  "version": "0.2.3",
-  "identifier": "ch.gaston.photauri",
+  "productName": "Picauri",
+  "version": "0.3.0",
+  "identifier": "ch.gaston.picauri",
   "build": {
     "frontendDist": "../ui"
   },
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "Photauri",
+        "title": "Picauri",
         "width": 1280,
         "height": 840,
         "minWidth": 800,

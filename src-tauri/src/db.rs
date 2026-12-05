@@ -103,6 +103,7 @@ pub struct PhotoFilter {
     pub tag: Option<String>,
     pub album_id: Option<i64>,
     pub sort_asc: Option<bool>,
+    pub direct_only: Option<bool>,
 }
 
 fn ensure_table_columns(conn: &Connection, table: &str, migrations: &[(&str, &str)]) -> Result<()> {
@@ -591,7 +592,10 @@ pub fn get_photos(conn: &Connection, filter: &PhotoFilter) -> Result<Vec<PhotoIt
         args.push(Box::new(m));
     }
     if let Some(ref f) = filter.folder_rel {
-        if !f.is_empty() {
+        if !f.is_empty() && filter.direct_only == Some(true) {
+            sql.push_str(" AND folder_rel = ?");
+            args.push(Box::new(f.clone()));
+        } else if !f.is_empty() {
             sql.push_str(
                 " AND (folder_rel = ? OR (length(folder_rel) > length(?) AND substr(folder_rel, 1, length(?) + 1) = ? || '/'))",
             );
@@ -981,6 +985,7 @@ mod tests {
                 tag: None,
                 album_id: None,
                 sort_asc: Some(true),
+                direct_only: None,
             },
         )
         .unwrap();
@@ -1012,6 +1017,7 @@ mod tests {
                 tag: None,
                 album_id: None,
                 sort_asc: Some(true),
+                direct_only: None,
             },
         )
         .unwrap();
@@ -1050,6 +1056,48 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_only_folder_filter_excludes_subfolders() {
+        let dir = std::env::temp_dir().join("picauri_db_direct_only_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = init_db(&dir.join("test.db")).unwrap();
+        let root_id = add_or_get_root(&conn, "C:/Fotos").unwrap();
+        for (name, folder) in [("a.jpg", "Trips"), ("b.jpg", "Trips/Rome"), ("c.jpg", "TripsExtra")] {
+            conn.execute(
+                "INSERT INTO photos (root_id, full_path, folder_rel, filename, mtime, size, taken_at, year, month)
+                 VALUES (?1, ?2, ?3, ?4, 1, 1, '2026-01-01 10:00:00', 2026, 1)",
+                params![root_id, format!("C:/Fotos/{folder}/{name}"), folder, name],
+            )
+            .unwrap();
+        }
+        let query = |direct_only: Option<bool>| {
+            get_photos(
+                &conn,
+                &PhotoFilter {
+                    year: None,
+                    month: None,
+                    folder_rel: Some("Trips".into()),
+                    search: None,
+                    favorites_only: None,
+                    hidden_only: None,
+                    tag: None,
+                    album_id: None,
+                    sort_asc: None,
+                    direct_only,
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|p| p.filename)
+            .collect::<Vec<_>>()
+        };
+        let mut all = query(None);
+        all.sort();
+        assert_eq!(all, ["a.jpg", "b.jpg"]);
+        assert_eq!(query(Some(true)), ["a.jpg"]);
     }
 
     #[test]
