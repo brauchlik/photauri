@@ -4,6 +4,8 @@
 
 A simple, fast local photo browser built with Rust + Tauri — in the spirit of Picasa 3, with no cloud, no face recognition and no bloated editing tools.
 
+**[⬇ Download picauri.exe](https://github.com/brauchlik/picauri/releases/latest/download/picauri.exe)** · [All releases](https://github.com/brauchlik/picauri/releases) · Windows 10/11, portable — just run it.
+
 ## Features
 
 - **Folders are the source of truth:** photo folders are only read, never modified, and indexed into a SQLite database (`library.db` + thumbnail cache).
@@ -22,7 +24,7 @@ cd src-tauri
 cargo run --release --offline
 ```
 
-Download: [Releases](https://github.com/brauchlik/picauri/releases) — run `picauri.exe` directly (Windows 10/11).
+Download: [picauri.exe](https://github.com/brauchlik/picauri/releases/latest/download/picauri.exe) or browse all [releases](https://github.com/brauchlik/picauri/releases).
 
 ## Data
 
